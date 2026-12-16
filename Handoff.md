@@ -23,7 +23,8 @@ before starting it; leave the result here when you stop.
 
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
-| — | — | (blocked on FNSTACK Phase 0) | — | open |
+| 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | claimed |
+| — | — | Steps 2+ (blocked on FNSTACK Phase 0) | — | open |
 
 ## Open items
 
