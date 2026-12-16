@@ -1,0 +1,1247 @@
+; FNIPX — IPX-over-UDP gaming shim (PLAN Step 2, first build)
+;
+; A resident IPX provider for DOS games (INT 7Ah ECB API, SPEC section 3)
+; that tunnels IPX frames to a DOSBox IPXNET server as a client, using
+; FNSTACK for all UDP work (SPEC section 2: FNIPX owns no IP code).
+; The wire framing implemented here is SPEC Appendix A, verified against
+; the DOSBox source in Step 1 — read that appendix before touching the
+; packet code, because several behaviours below are deliberately odd
+; (network number 0, source fields overwritten at send time, socket 2
+; reserved) and each one is DOSBox compatibility, not a bug.
+;
+; FNSTACK access follows the API contract in FNSTACK draft PR #1
+; (docs/api-contract.md): INT 2Fh AH=D7h, consumer 1, one UDP socket
+; with a deferred callback. The callback discipline in that contract —
+; at most one nonblocking receive, bounded work, no other stack calls —
+; shapes the receive path: anything that needs a send (the ping reply)
+; is queued and flushed from foreground context instead.
+;
+; Known first-build limits, recorded in Handoff.md: no AES scheduling
+; (function 6/7), no SPX (SPEC section 5), and the shared staging
+; buffers are not reentrant — an ESR that itself calls IPX send would
+; clobber a packet in flight, so ESRs here follow the common game
+; pattern of flag-setting only.
+;
+; Build: nasm -f bin -o FNIPX.COM src/fnipx.asm   (see build.py)
+
+        bits 16
+        org 100h
+
+; ---------------------------------------------------------------------------
+; Constants
+; ---------------------------------------------------------------------------
+
+FN_AH           equ 0D7h        ; FNSTACK multiplex AH
+FN_QUERY_AX     equ 0D7FFh      ; query function (AL=FFh)
+FN_REGISTER     equ 02h
+FN_UDP_OPEN     equ 10h
+FN_UDP_SEND     equ 12h
+FN_UDP_RECV     equ 13h
+FN_ERR_WOULDBLOCK equ 0FF06h
+
+IPX_MAX_PACKET  equ 1424        ; Appendix A.1 (IPXBUFFERSIZE)
+MAX_SOCKETS     equ 16
+MAX_LISTEN      equ 16
+
+DEFAULT_SERVER_PORT equ 213     ; Appendix A.1
+DEFAULT_LOCAL_PORT  equ 8025    ; 8024 is reserved in the FNSTACK contract
+
+; ECB field offsets (the layout games build; descriptors follow at 36)
+ECB_ESR         equ 4
+ECB_INUSE       equ 8
+ECB_COMPLETION  equ 9
+ECB_SOCKET      equ 10          ; stored big-endian, as games store it
+ECB_IMMED       equ 28          ; 6-byte immediate address
+ECB_FRAGCOUNT   equ 34
+ECB_FRAGS       equ 36          ; each descriptor: offset, segment, size
+FRAG_PTR        equ 0
+FRAG_SIZE       equ 4
+
+; IPX header field offsets (Appendix A.2)
+HDR_CHECKSUM    equ 0
+HDR_LENGTH      equ 2
+HDR_DEST_NET    equ 6
+HDR_DEST_NODE   equ 10
+HDR_DEST_SOCKET equ 16
+HDR_SRC_NET     equ 18
+HDR_SRC_NODE    equ 22
+HDR_SRC_SOCKET  equ 28
+HDR_SIZE        equ 30
+
+; FNSTACK request block offsets (contract: packed 24-byte block at DS:SI)
+RQ_SIZE         equ 0
+RQ_TIMEOUT      equ 2
+RQ_LOCALPORT    equ 4
+RQ_PEERPORT     equ 6
+RQ_PEERIP       equ 8
+RQ_DATAPTR      equ 12
+RQ_CAPACITY     equ 16
+RQ_ACTUAL       equ 18
+RQ_CALLBACK     equ 20
+
+; ---------------------------------------------------------------------------
+; Resident data
+; ---------------------------------------------------------------------------
+
+start:
+        jmp install             ; transient installer is at the end
+
+; --- FNSTACK state ---
+fn_token        dw 0            ; consumer token from registration
+udp_handle      dw 0            ; the one UDP socket FNIPX owns
+server_ip       db 0,0,0,0      ; IPXNET server, network-order octets
+server_port     dw DEFAULT_SERVER_PORT
+local_port      dw DEFAULT_LOCAL_PORT
+
+; --- Assigned IPX address (Appendix A.3: adopted from the ack) ---
+local_net       db 0,0,0,0      ; the ack's dest network: 0 in practice
+local_node      db 0,0,0,0,0,0  ; PackedIP of our endpoint, server-observed
+registered      db 0            ; set once the ack has been adopted
+
+; --- Open IPX sockets: canonical (host-order) socket numbers ---
+socket_table    times MAX_SOCKETS dw 0
+
+; --- Listening ECBs posted by games. Each entry is 4 words: ECB
+; offset, ECB segment, socket (big-endian as stored in the ECB, so it
+; compares directly against a packet's dest socket), spare. ---
+listen_table    times MAX_LISTEN*4 dw 0
+listen_count    dw 0
+
+; --- Packet staging. Two full-size buffers are the resident cost of
+; never copying through the game's fragments more than once per hop. ---
+rx_buffer       times IPX_MAX_PACKET db 0
+tx_buffer       times IPX_MAX_PACKET db 0
+
+; --- Deferred ping reply (Appendix A.6). The FNSTACK callback may not
+; send, so the reply target is stashed here and flushed on the next
+; foreground IPX call — relinquish arrives constantly while games wait.
+ping_pending    db 0
+ping_target     db 0,0,0,0,0,0  ; PackedIP of the ping's sender
+
+; --- Saved interrupt vectors ---
+old_int2f       dd 0
+
+; --- FNSTACK request block (one, reused; see the reentrancy note in
+; the header: foreground calls and the deferred callback never overlap,
+; because the callback only fires from FNSTACK service points). ---
+request_block   times 24 db 0
+
+; Scratch for the ECB currently being sent / delivered.
+work_ecb_seg    dw 0
+work_ecb_off    dw 0
+work_pkt        dw 0            ; packet pointer (our segment)
+work_len        dw 0            ; packet length
+work_src_off    dw 0            ; running source offset in fragment copies
+
+; ---------------------------------------------------------------------------
+; IPX entry points
+;
+; Games reach IPX two ways: INT 7Ah, and the far-call entry handed out
+; by INT 2Fh AX=7A00h. Both land in ipx_common with an interrupt-style
+; frame on the stack: the far entry pushes flags first so a single
+; IRET serves both. Register contract is the classic IPX one: BX is
+; the function number; handlers return register values by patching the
+; saved frame through dispatch_bp (see ret_set_* below).
+; ---------------------------------------------------------------------------
+
+ipx_entry_far:
+        pushf
+        jmp ipx_common
+
+int7a_handler:
+        jmp ipx_common          ; interrupt entry: flags already framed
+
+ipx_common:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        push cs
+        pop ds                  ; DS = our segment while resident
+        call ipx_dispatch
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        iret
+
+; dispatch_bp points at ipx_dispatch's own frame, from which the
+; caller's saved registers sit at fixed offsets: with BP set just
+; after `push bp / mov bp, sp` in ipx_dispatch, [bp+4]=saved ES,
+; +6 DS, +8 BP, +10 DI, +12 SI, +14 DX, +16 CX, +18 BX, +20 AX.
+; Handlers use the saved BP value (kept in dispatch_bp) rather than
+; their own stack frame, so nesting depth never changes the math.
+; dispatch_bp is saved/restored around the dispatch so an ESR that
+; re-enters IPX cannot corrupt an outer call's frame pointer.
+dispatch_bp     dw 0
+
+ipx_dispatch:
+        push bp
+        mov bp, sp
+        push word [dispatch_bp]
+        mov [dispatch_bp], bp
+        ; Any foreground IPX call is a service point for a queued
+        ; ping reply (the callback is not allowed to send).
+        call service_ping
+        cmp bx, 0x0000
+        je fn_open_socket
+        cmp bx, 0x0001
+        je fn_close_socket
+        cmp bx, 0x0002
+        je fn_get_local_target
+        cmp bx, 0x0003
+        je fn_send_packet
+        cmp bx, 0x0004
+        je fn_listen
+        cmp bx, 0x0005
+        je fn_cancel
+        cmp bx, 0x0008
+        je fn_interval_marker
+        cmp bx, 0x0009
+        je fn_get_address
+        cmp bx, 0x000A
+        je fn_relinquish
+        cmp bx, 0x000B
+        je fn_noop
+        cmp bx, 0x000D
+        je fn_get_packet_size
+        cmp bx, 0x0010
+        je fn_spx_check
+        cmp bx, 0x001A
+        je fn_get_max_packet_size
+        mov al, 0FFh              ; unknown function: report in AL
+        call ret_set_al
+        jmp dispatch_out
+fn_open_socket:
+        call do_open_socket
+        jmp dispatch_out
+fn_close_socket:
+        call do_close_socket
+        jmp dispatch_out
+fn_get_local_target:
+        call do_get_local_target
+        jmp dispatch_out
+fn_send_packet:
+        call do_send_packet
+        jmp dispatch_out
+fn_listen:
+        call do_listen
+        jmp dispatch_out
+fn_cancel:
+        call do_cancel
+        jmp dispatch_out
+fn_interval_marker:
+        push ds
+        xor ax, ax
+        mov ds, ax
+        mov ax, [046Ch]           ; BIOS tick word, as DOSBox returns
+        pop ds
+        call ret_set_ax
+        jmp dispatch_out
+fn_get_address:
+        call do_get_address
+        jmp dispatch_out
+fn_relinquish:
+fn_noop:
+        jmp dispatch_out
+fn_get_packet_size:
+        mov ax, 1024              ; DOSBox's answer to function 0Dh
+        call ret_set_ax
+        jmp dispatch_out
+fn_spx_check:
+        xor al, al                ; SPEC section 5: no SPX in v1
+        call ret_set_al
+        jmp dispatch_out
+fn_get_max_packet_size:
+        mov ax, IPX_MAX_PACKET
+        call ret_set_ax
+        jmp dispatch_out
+dispatch_out:
+        pop word [dispatch_bp]
+        pop bp
+        ret
+
+; ret_set_ax / ret_set_al / ret_set_dx: write a return value into the
+; caller's saved register frame. Value arrives in AX (or AL). The
+; frame lives on the stack, so the write goes through SS explicitly —
+; a plain [bx+..] would address DS (our data) and silently write into
+; the TSR's own variables instead.
+ret_set_ax:
+        push bx
+        mov bx, [dispatch_bp]
+        mov [ss:bx+20], ax
+        pop bx
+        ret
+ret_set_al:
+        push bx
+        mov bx, [dispatch_bp]
+        mov [ss:bx+20], al
+        pop bx
+        ret
+ret_set_dx:
+        push bx
+        mov bx, [dispatch_bp]
+        mov [ss:bx+14], ax
+        pop bx
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 0: open socket. DX = socket in high-low order (games pass
+; socket numbers byte-swapped, the convention DOSBox also implements);
+; AL on entry = longevity, ignored — sockets live as long as the TSR.
+; Returns AL=0 and the assigned number in DX (same order), FFh if the
+; socket is already open, FEh if the table is full. DX=0 asks for a
+; dynamic socket, assigned from 4002h up.
+; ---------------------------------------------------------------------------
+do_open_socket:
+        mov ax, dx
+        xchg ah, al               ; canonical host order
+        cmp ax, 0
+        jne .have_number
+        mov ax, 4002h
+.have_number:
+        xor di, di                ; free-slot pointer (0 = none yet)
+        mov cx, MAX_SOCKETS
+        mov bx, socket_table
+.scan:
+        cmp word [bx], 0
+        je .free
+        cmp [bx], ax
+        je .already
+        add bx, 2
+        loop .scan
+        cmp di, 0
+        je .full
+        jmp .store
+.free:
+        cmp di, 0
+        jne .next_free
+        mov di, bx
+.next_free:
+        add bx, 2
+        loop .scan
+        cmp di, 0
+        je .full
+.store:
+        mov bx, di
+        mov [bx], ax
+        xchg ah, al               ; back to high-low order for DX
+        call ret_set_dx
+        xor al, al
+        call ret_set_al
+        ret
+.already:
+        mov al, 0FFh
+        call ret_set_al
+        ret
+.full:
+        mov al, 0FEh
+        call ret_set_al
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 1: close socket. DX = socket (high-low). Listening ECBs on
+; the socket are completed as cancelled without an ESR call — the game
+; is tearing the socket down, and DOSBox drops them the same way.
+; ---------------------------------------------------------------------------
+do_close_socket:
+        mov ax, dx
+        xchg ah, al               ; canonical host order
+        mov cx, MAX_SOCKETS
+        mov bx, socket_table
+.scan:
+        cmp [bx], ax
+        je .found
+        add bx, 2
+        loop .scan
+        ret
+.found:
+        mov word [bx], 0
+        mov ax, dx                ; ECB form is the big-endian original
+        call cancel_listeners_for_socket
+        ret
+
+; cancel_listeners_for_socket: AX = socket in big-endian ECB form.
+cancel_listeners_for_socket:
+        push ax
+        xor bx, bx                ; index
+.loop:
+        cmp bx, [listen_count]
+        jae .done
+        mov di, bx
+        shl di, 1
+        shl di, 1
+        shl di, 1                 ; entries are 8 bytes
+        pop ax
+        push ax
+        cmp [listen_table+di+4], ax
+        jne .next
+        push es
+        push si
+        mov si, [listen_table+di]
+        mov es, [listen_table+di+2]
+        mov byte [es:si+ECB_COMPLETION], 0FCh
+        mov byte [es:si+ECB_INUSE], 0
+        pop si
+        pop es
+        call remove_listen_entry  ; BX = index; table compacts, so
+        jmp .loop                 ; recheck the same index
+.next:
+        inc bx
+        jmp .loop
+.done:
+        pop ax
+        ret
+
+; remove_listen_entry: BX = index to remove; later entries shift down.
+remove_listen_entry:
+        push ax
+        push bx
+        push cx
+        push si
+        push di
+        push es
+        push cs
+        pop es                    ; ES = ours for the move
+        mov cx, [listen_count]
+        sub cx, bx
+        dec cx                    ; entries after BX
+        cmp cx, 0
+        jle .tail
+        mov di, bx
+        shl di, 1
+        shl di, 1
+        shl di, 1
+        lea di, [listen_table+di]
+        lea si, [di+8]
+        shl cx, 1
+        shl cx, 1                 ; 4 words per entry
+        rep movsw
+.tail:
+        dec word [listen_count]
+        pop es
+        pop di
+        pop si
+        pop cx
+        pop bx
+        pop ax
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 2: get local target. ES:SI -> 10-byte target address,
+; ES:DI -> 6-byte immediate address buffer. On a one-hop virtual
+; network the immediate address is the target node itself — there is
+; no bridge to resolve, because the IPXNET server is the relay
+; (Appendix A.4).
+; ---------------------------------------------------------------------------
+do_get_local_target:
+        push ds
+        push es
+        pop ds                    ; DS:SI = caller's target address
+        add si, 4                 ; skip the network half
+        mov cx, 3
+        rep movsw                 ; ES:DI receives the node
+        pop ds
+        xor al, al
+        call ret_set_al
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 9: get internetwork address. ES:SI -> 10-byte buffer
+; receiving our assigned network+node (Appendix A.3).
+; ---------------------------------------------------------------------------
+do_get_address:
+        push si
+        mov di, si
+        mov si, local_net
+        mov cx, 5                 ; 10 bytes as words; DS=ours, ES=game
+        rep movsw
+        pop si
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 4: listen for packet. ES:SI -> ECB. Recorded in the listen
+; table; completion happens in deliver_packet.
+; ---------------------------------------------------------------------------
+do_listen:
+        mov ax, [listen_count]
+        cmp ax, MAX_LISTEN
+        jae .full
+        mov bx, ax
+        shl bx, 1
+        shl bx, 1
+        shl bx, 1                 ; 8-byte entries
+        mov [listen_table+bx], si
+        mov [listen_table+bx+2], es
+        mov ax, [es:si+ECB_SOCKET]
+        mov [listen_table+bx+4], ax
+        inc word [listen_count]
+        ret
+.full:
+        mov byte [es:si+ECB_COMPLETION], 0FEh
+        mov byte [es:si+ECB_INUSE], 0
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 5: cancel event. ES:SI -> ECB. A posted listener is removed
+; and completed as cancelled, without an ESR call (the IPX contract
+; for cancel). AL=0 on success, FFh if the ECB was not pending.
+; ---------------------------------------------------------------------------
+do_cancel:
+        xor bx, bx
+.scan:
+        cmp bx, [listen_count]
+        jae .notfound
+        mov di, bx
+        shl di, 1
+        shl di, 1
+        shl di, 1
+        cmp [listen_table+di], si
+        jne .next
+        mov ax, es
+        cmp [listen_table+di+2], ax
+        jne .next
+        mov byte [es:si+ECB_COMPLETION], 0FCh
+        mov byte [es:si+ECB_INUSE], 0
+        call remove_listen_entry
+        xor al, al
+        call ret_set_al
+        ret
+.next:
+        inc bx
+        jmp .scan
+.notfound:
+        mov al, 0FFh
+        call ret_set_al
+        ret
+
+; ---------------------------------------------------------------------------
+; Function 3: send packet. ES:SI -> ECB with fragment descriptors.
+; The packet is gathered into tx_buffer, its source fields are
+; overwritten with our assigned address (Appendix A.4: the relay's
+; broadcast exclusion and unicast replies both key on the source
+; PackedIP, so a game-supplied source cannot be trusted), and it goes
+; to FNSTACK as one UDP datagram to the IPXNET server. Loopback and
+; broadcast self-delivery mirror the DOSBox client (Appendix A.7): a
+; broadcast also lands in our own listening ECBs; a packet addressed
+; to ourselves never leaves the machine.
+; ---------------------------------------------------------------------------
+do_send_packet:
+        mov [work_ecb_seg], es
+        mov [work_ecb_off], si
+        call gather_fragments     ; AX = total length, CF = too big
+        jc .malformed
+        mov bx, ax                ; BX = packet length
+        mov [work_len], bx
+        ; --- Patch the header (Appendices A.4/A.7) ---
+        mov word [tx_buffer+HDR_CHECKSUM], 0FFFFh
+        mov ax, bx
+        xchg ah, al               ; length is big-endian on the wire
+        mov [tx_buffer+HDR_LENGTH], ax
+        mov ax, [local_net]
+        mov [tx_buffer+HDR_SRC_NET], ax
+        mov ax, [local_net+2]
+        mov [tx_buffer+HDR_SRC_NET+2], ax
+        mov ax, [local_node]
+        mov [tx_buffer+HDR_SRC_NODE], ax
+        mov ax, [local_node+2]
+        mov [tx_buffer+HDR_SRC_NODE+2], ax
+        mov ax, [local_node+4]
+        mov [tx_buffer+HDR_SRC_NODE+4], ax
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        mov ax, [es:si+ECB_SOCKET]
+        mov [tx_buffer+HDR_SRC_SOCKET], ax
+        ; --- Loopback? dest network+node == ours ---
+        mov ax, [local_net]
+        cmp [tx_buffer+HDR_DEST_NET], ax
+        jne .not_loopback
+        mov ax, [local_net+2]
+        cmp [tx_buffer+HDR_DEST_NET+2], ax
+        jne .not_loopback
+        mov ax, [local_node]
+        cmp [tx_buffer+HDR_DEST_NODE], ax
+        jne .not_loopback
+        mov ax, [local_node+2]
+        cmp [tx_buffer+HDR_DEST_NODE+2], ax
+        jne .not_loopback
+        mov ax, [local_node+4]
+        cmp [tx_buffer+HDR_DEST_NODE+4], ax
+        jne .not_loopback
+        mov si, tx_buffer
+        mov bx, [work_len]
+        call deliver_packet       ; local delivery only (A.7)
+        jmp .complete
+.not_loopback:
+        mov bx, [work_len]
+        call udp_send_tx          ; AX = FNSTACK status
+        cmp ax, 0
+        jne .send_failed
+        ; --- Broadcast self-delivery: an ECB immediate address of
+        ; all FFh means DOSBox also delivers the packet locally. ---
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        lea di, [si+ECB_IMMED]
+        mov cx, 6
+.chk_bcast:
+        cmp byte [es:di], 0FFh
+        jne .complete
+        inc di
+        loop .chk_bcast
+        mov si, tx_buffer
+        mov bx, [work_len]
+        call deliver_packet
+        jmp .complete
+.send_failed:
+        mov al, 0FEh              ; undeliverable
+        jmp .finish_ecb
+.malformed:
+        mov al, 0FDh
+.finish_ecb:
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        mov [es:si+ECB_COMPLETION], al
+        mov byte [es:si+ECB_INUSE], 0
+        call call_esr
+        ret
+.complete:
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        mov byte [es:si+ECB_COMPLETION], 0
+        mov byte [es:si+ECB_INUSE], 0
+        call call_esr
+        ret
+
+; gather_fragments: copies the send ECB's fragments into tx_buffer.
+; Returns AX = total length, CF set if the total exceeds the tunnel
+; maximum. DS is restored to our segment on return.
+gather_fragments:
+        mov di, tx_buffer
+        xor bp, bp                ; running total
+        ; Load SI while DS still addresses our variables — after the
+        ; segment switch, [work_ecb_off] would read the game's memory
+        ; at the same offset instead.
+        mov si, [work_ecb_off]
+        mov ds, [work_ecb_seg]
+        mov cx, [si+ECB_FRAGCOUNT]
+        lea bx, [si+ECB_FRAGS]
+.frag:
+        cmp cx, 0
+        je .done
+        push cx
+        push bx
+        ; Read this descriptor before DS changes.
+        mov dx, [bx+FRAG_SIZE]
+        mov ax, [bx+FRAG_PTR]
+        mov bx, [bx+FRAG_PTR+2]   ; fragment segment
+        add bp, dx
+        cmp bp, IPX_MAX_PACKET
+        ja .big
+        push ds
+        mov ds, bx
+        mov si, ax
+        mov cx, dx
+        push es
+        push cs
+        pop es                    ; ES = ours (destination)
+        rep movsb
+        pop es
+        pop ds
+        pop bx
+        pop cx
+        add bx, 6
+        dec cx
+        jmp .frag
+.big:
+        pop bx
+        pop cx
+        push cs
+        pop ds
+        stc
+        ret
+.done:
+        mov ax, bp
+        push cs
+        pop ds
+        clc
+        ret
+
+; ---------------------------------------------------------------------------
+; deliver_packet: SI -> packet in our segment, BX = length.
+; Completes a listening ECB whose socket matches the packet's dest
+; socket. Two packet classes never reach an ECB (Appendix A): a
+; registration ack arriving before `registered` is set is adopted
+; here (the FNSTACK callback can beat the installer's polling loop to
+; the ack, and losing it would hang the install), and socket-2 ping
+; broadcasts are intercepted and queued for a foreground reply.
+; ---------------------------------------------------------------------------
+deliver_packet:
+        mov [work_pkt], si
+        mov [work_len], bx
+        ; --- Registration ack? ---
+        cmp byte [registered], 0
+        jne .not_ack
+        cmp bx, HDR_SIZE
+        jne .not_ack
+        cmp word [si+HDR_DEST_SOCKET], 0200h  ; socket 2, big-endian
+        jne .not_ack
+        mov ax, [si+HDR_DEST_NET]
+        mov [local_net], ax
+        mov ax, [si+HDR_DEST_NET+2]
+        mov [local_net+2], ax
+        mov ax, [si+HDR_DEST_NODE]
+        mov [local_node], ax
+        mov ax, [si+HDR_DEST_NODE+2]
+        mov [local_node+2], ax
+        mov ax, [si+HDR_DEST_NODE+4]
+        mov [local_node+4], ax
+        mov byte [registered], 1
+        ret
+.not_ack:
+        ; --- Ping? dest socket 2, dest node all FFh (A.6) ---
+        cmp word [si+HDR_DEST_SOCKET], 0200h
+        jne .not_ping
+        cmp word [si+HDR_DEST_NODE], 0FFFFh
+        jne .not_ping
+        cmp word [si+HDR_DEST_NODE+2], 0FFFFh
+        jne .not_ping
+        cmp word [si+HDR_DEST_NODE+4], 0FFFFh
+        jne .not_ping
+        mov ax, [si+HDR_SRC_NODE]
+        mov [ping_target], ax
+        mov ax, [si+HDR_SRC_NODE+2]
+        mov [ping_target+2], ax
+        mov ax, [si+HDR_SRC_NODE+4]
+        mov [ping_target+4], ax
+        mov byte [ping_pending], 1
+        ret
+.not_ping:
+        ; --- Find a listening ECB for the dest socket ---
+        mov dx, [si+HDR_DEST_SOCKET]
+        xor bx, bx
+.scan:
+        cmp bx, [listen_count]
+        jae .dropped
+        mov di, bx
+        shl di, 1
+        shl di, 1
+        shl di, 1
+        cmp [listen_table+di+4], dx
+        je .found
+        inc bx
+        jmp .scan
+.dropped:
+        ret                       ; no listener: packet loss, as DOSBox
+.found:
+        mov ax, [listen_table+di]
+        mov [work_ecb_off], ax
+        mov ax, [listen_table+di+2]
+        mov [work_ecb_seg], ax
+        ; Remove the entry before completing the ECB, so a game that
+        ; reposts it from its ESR sees a clean table.
+        call remove_listen_entry  ; BX = index
+        ; Immediate address = the packet's source node.
+        mov es, [work_ecb_seg]
+        mov di, [work_ecb_off]
+        add di, ECB_IMMED
+        mov si, [work_pkt]
+        add si, HDR_SRC_NODE
+        mov cx, 3
+        rep movsw                 ; DS = ours, ES = game's segment
+        ; Copy the packet across the ECB's fragments.
+        mov word [work_src_off], 0
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        mov cx, [es:si+ECB_FRAGCOUNT]
+        lea bx, [si+ECB_FRAGS]
+.frag:
+        cmp cx, 0
+        je .copied
+        push cx
+        push bx
+        mov dx, [work_len]
+        sub dx, [work_src_off]
+        cmp dx, 0
+        je .frag_done             ; packet exhausted
+        mov ax, [es:bx+FRAG_SIZE]
+        cmp ax, dx
+        jbe .fits
+        mov ax, dx
+.fits:                            ; AX = bytes to copy this fragment
+        push ax
+        mov di, [es:bx+FRAG_PTR]
+        mov si, [work_pkt]
+        add si, [work_src_off]
+        add [work_src_off], ax
+        mov cx, ax
+        push ds
+        push es
+        mov es, [es:bx+FRAG_PTR+2]
+        push cs
+        pop ds                    ; DS = ours (packet source)
+        rep movsb
+        pop es
+        pop ds
+        pop ax
+.frag_done:
+        pop bx
+        pop cx
+        add bx, 6
+        dec cx
+        jmp .frag
+.copied:
+        mov es, [work_ecb_seg]
+        mov si, [work_ecb_off]
+        mov byte [es:si+ECB_COMPLETION], 0
+        mov byte [es:si+ECB_INUSE], 0
+        call call_esr
+        ret
+
+; call_esr: ES:SI -> completed ECB. Calls the game's ESR if one is
+; registered, with ES:SI pointing at the ECB and interrupts off, the
+; way a real IPX driver does. Preserves all registers.
+call_esr:
+        cmp word [es:si+ECB_ESR], 0
+        jne .has_esr
+        cmp word [es:si+ECB_ESR+2], 0
+        je .none
+.has_esr:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        pushf
+        cli
+        call far [es:si+ECB_ESR]
+        popf
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+.none:
+        ret
+
+; ---------------------------------------------------------------------------
+; service_ping: send a queued ping reply (foreground only). The reply
+; is a header-only packet to the ping's source PackedIP, from our
+; assigned address, socket 2 at both ends (Appendix A.6). Socket
+; numbers are stored big-endian: a little-endian word write of 0200h
+; puts 00 02 on the wire, which is what the header needs.
+; ---------------------------------------------------------------------------
+service_ping:
+        cmp byte [ping_pending], 0
+        je .none
+        cmp byte [registered], 0
+        je .none
+        mov byte [ping_pending], 0
+        push bx
+        push di
+        push es
+        push cs
+        pop es
+        mov di, tx_buffer
+        mov cx, HDR_SIZE/2
+        xor ax, ax
+        rep stosw
+        pop es
+        mov word [tx_buffer+HDR_CHECKSUM], 0FFFFh
+        mov word [tx_buffer+HDR_LENGTH], 1E00h  ; 30, big-endian
+        mov ax, [ping_target]
+        mov [tx_buffer+HDR_DEST_NODE], ax
+        mov ax, [ping_target+2]
+        mov [tx_buffer+HDR_DEST_NODE+2], ax
+        mov ax, [ping_target+4]
+        mov [tx_buffer+HDR_DEST_NODE+4], ax
+        mov word [tx_buffer+HDR_DEST_SOCKET], 0200h
+        mov ax, [local_net]
+        mov [tx_buffer+HDR_SRC_NET], ax
+        mov ax, [local_net+2]
+        mov [tx_buffer+HDR_SRC_NET+2], ax
+        mov ax, [local_node]
+        mov [tx_buffer+HDR_SRC_NODE], ax
+        mov ax, [local_node+2]
+        mov [tx_buffer+HDR_SRC_NODE+2], ax
+        mov ax, [local_node+4]
+        mov [tx_buffer+HDR_SRC_NODE+4], ax
+        mov word [tx_buffer+HDR_SRC_SOCKET], 0200h
+        mov bx, HDR_SIZE
+        call udp_send_tx
+        pop di
+        pop bx
+.none:
+        ret
+
+; ---------------------------------------------------------------------------
+; FNSTACK UDP helpers. All use the shared 24-byte request block.
+; ---------------------------------------------------------------------------
+
+; udp_send_tx: send tx_buffer (BX = length) to the IPXNET server.
+; Retries a bounded number of times on FF06h (ARP would-block),
+; yielding through DOS idle between attempts, per the contract's
+; retry note. Returns AX = 0 on success, else the FNSTACK error.
+udp_send_tx:
+        mov word [request_block+RQ_SIZE], 24
+        mov word [request_block+RQ_TIMEOUT], 0
+        mov ax, [local_port]
+        mov [request_block+RQ_LOCALPORT], ax
+        mov ax, [server_port]
+        mov [request_block+RQ_PEERPORT], ax
+        mov ax, [server_ip]
+        mov [request_block+RQ_PEERIP], ax
+        mov ax, [server_ip+2]
+        mov [request_block+RQ_PEERIP+2], ax
+        mov word [request_block+RQ_DATAPTR], tx_buffer
+        mov word [request_block+RQ_DATAPTR+2], cs
+        mov [request_block+RQ_CAPACITY], bx
+        mov cx, 200               ; bounded ARP retry budget
+.retry:
+        push cx
+        mov si, request_block
+        mov bx, [fn_token]
+        mov cx, [udp_handle]
+        mov ax, (FN_AH << 8) | FN_UDP_SEND
+        int 2Fh
+        pop cx
+        cmp ax, FN_ERR_WOULDBLOCK
+        jne .done
+        int 28h                   ; DOS idle: let FNSTACK service ARP
+        loop .retry
+        mov ax, FN_ERR_WOULDBLOCK
+.done:
+        ret
+
+; udp_recv_rx: one nonblocking receive into rx_buffer.
+; Returns AX = 0 and BX = length on success, else the FNSTACK error.
+udp_recv_rx:
+        mov word [request_block+RQ_SIZE], 24
+        mov word [request_block+RQ_TIMEOUT], 0
+        mov ax, [local_port]
+        mov [request_block+RQ_LOCALPORT], ax
+        mov word [request_block+RQ_DATAPTR], rx_buffer
+        mov word [request_block+RQ_DATAPTR+2], cs
+        mov word [request_block+RQ_CAPACITY], IPX_MAX_PACKET
+        mov si, request_block
+        mov bx, [fn_token]
+        mov cx, [udp_handle]
+        mov ax, (FN_AH << 8) | FN_UDP_RECV
+        int 2Fh
+        cmp ax, 0
+        jne .err
+        mov bx, [request_block+RQ_ACTUAL]
+.err:
+        ret
+
+; ---------------------------------------------------------------------------
+; FNSTACK deferred callback. Entered by a far call on FNSTACK's stack
+; with BX=token, CX=handle, DS=ES=SS=FNSTACK's segment (contract).
+; Exactly one nonblocking receive is performed; the packet is
+; dispatched to its ECB (bounded work, ESR included — that is the
+; ECB/ESR contract the upcall model exists for), and anything needing
+; a send stays queued for foreground service. Registers, segments and
+; flags are restored before RETF.
+; ---------------------------------------------------------------------------
+fnstack_callback:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        push cs
+        pop ds                    ; DS = ours for the receive + dispatch
+        call udp_recv_rx
+        cmp ax, 0
+        jne .out
+        mov si, rx_buffer
+        call deliver_packet       ; BX = length from udp_recv_rx
+.out:
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        retf
+
+; ---------------------------------------------------------------------------
+; INT 2Fh hook: answer the IPX presence probe (AX=7A00h -> AL=FFh,
+; ES:DI = far entry) and chain everything else — including FNSTACK's
+; own AH=D7h calls, which must reach the handler below us.
+; ---------------------------------------------------------------------------
+int2f_handler:
+        cmp ax, 7A00h
+        je .ipx_probe
+        jmp far [cs:old_int2f]
+.ipx_probe:
+        mov al, 0FFh
+        push cs
+        pop es
+        mov di, ipx_entry_far
+        iret
+
+resident_end:                     ; everything above stays resident
+
+; ---------------------------------------------------------------------------
+; Installer (transient). Parses the server address, registers with
+; FNSTACK, performs the IPXNET registration handshake, hooks the
+; interrupts and goes resident. Any failure prints a reason and exits
+; without installing — a half-registered TSR would poison the server
+; table (Appendix A.5: slots are never freed), so registration is the
+; last irreversible step and happens exactly once.
+;
+; Usage: FNIPX <server-ipv4> [server-port] [local-port]
+; ---------------------------------------------------------------------------
+
+msg_no_fnstack  db 'FNIPX: FNSTACK is not loaded.', 13, 10, '$'
+msg_usage       db 'Usage: FNIPX <server-ipv4> [server-port] [local-port]', 13, 10, '$'
+msg_reg_fail    db 'FNIPX: FNSTACK consumer registration failed.', 13, 10, '$'
+msg_open_fail   db 'FNIPX: FNSTACK UDP open failed.', 13, 10, '$'
+msg_no_ack      db 'FNIPX: no registration reply from the IPXNET server.', 13, 10, '$'
+msg_installed   db 'FNIPX: registered with the IPXNET server.', 13, 10, '$'
+
+install:
+        ; --- Parse the command tail: server IPv4, optional ports ---
+        mov si, 81h
+        call skip_spaces
+        cmp al, 13
+        je .usage
+        call parse_ipv4           ; fills server_ip; CF on error
+        jc .usage
+        call skip_spaces
+        cmp al, 13
+        je .ports_done
+        call parse_number         ; server port
+        jc .usage
+        mov [server_port], ax
+        call skip_spaces
+        cmp al, 13
+        je .ports_done
+        call parse_number         ; local port
+        jc .usage
+        mov [local_port], ax
+.ports_done:
+        ; --- Probe FNSTACK presence (contract query) ---
+        mov ax, FN_QUERY_AX
+        mov bx, 4E46h             ; 'NF'
+        mov cx, 5453h             ; 'TS'
+        int 2Fh
+        cmp dx, 0100h             ; contract: DX returns version 1.0
+        jne .no_fnstack
+        ; --- Register as consumer 1 (FNIPX) ---
+        mov ax, (FN_AH << 8) | FN_REGISTER
+        mov cx, 1
+        int 2Fh
+        cmp ax, 0
+        jne .reg_fail
+        mov [fn_token], bx
+        ; --- Open the UDP socket with our deferred callback ---
+        mov word [request_block+RQ_SIZE], 24
+        mov word [request_block+RQ_TIMEOUT], 0
+        mov ax, [local_port]
+        mov [request_block+RQ_LOCALPORT], ax
+        mov word [request_block+RQ_CALLBACK], fnstack_callback
+        mov word [request_block+RQ_CALLBACK+2], cs
+        mov si, request_block
+        mov bx, [fn_token]
+        mov ax, (FN_AH << 8) | FN_UDP_OPEN
+        int 2Fh
+        cmp ax, 0
+        jne .open_fail
+        mov [udp_handle], cx
+        ; --- Send the registration packet (Appendix A.3) ---
+        call build_registration
+        mov bx, HDR_SIZE
+        call udp_send_tx
+        cmp ax, 0
+        jne .no_ack
+        ; --- Wait for the ack, up to ~5 seconds of BIOS ticks. The
+        ; ack may arrive through the callback (which adopts it in
+        ; deliver_packet) or through this polling loop, whichever
+        ; FNSTACK services first; both paths set `registered`. ---
+        push ds
+        xor ax, ax
+        mov ds, ax
+        mov bx, [046Ch]           ; starting tick
+        pop ds
+.wait_ack:
+        cmp byte [registered], 1
+        je .registered_ok
+        call udp_recv_rx
+        cmp ax, 0
+        jne .no_packet
+        push bx
+        mov si, rx_buffer
+        call deliver_packet
+        pop bx
+.no_packet:
+        cmp byte [registered], 1
+        je .registered_ok
+        push ds
+        xor ax, ax
+        mov ds, ax
+        mov ax, [046Ch]
+        pop ds
+        sub ax, bx
+        cmp ax, 91                ; ~5 s at 18.2 Hz
+        jb .wait_ack
+        jmp .no_ack
+.registered_ok:
+        ; --- Hook INT 7Ah and INT 2Fh ---
+        mov ax, 352Fh
+        int 21h
+        mov [old_int2f], bx
+        mov [old_int2f+2], es
+        push ds
+        push cs
+        pop ds
+        mov dx, int2f_handler
+        mov ax, 252Fh
+        int 21h
+        mov dx, int7a_handler
+        mov ax, 257Ah
+        int 21h
+        pop ds
+        mov dx, msg_installed
+        mov ah, 09h
+        int 21h
+        ; --- Go resident. resident_end is PSP-relative (the .COM
+        ; origin sits at offset 100h in the same segment), so the
+        ; paragraph count is the label value rounded up. ---
+        mov dx, resident_end
+        add dx, 15
+        shr dx, 1
+        shr dx, 1
+        shr dx, 1
+        shr dx, 1
+        mov ax, 3100h
+        int 21h
+.usage:
+        mov dx, msg_usage
+        jmp .print_exit
+.no_fnstack:
+        mov dx, msg_no_fnstack
+        jmp .print_exit
+.reg_fail:
+        mov dx, msg_reg_fail
+        jmp .print_exit
+.open_fail:
+        mov dx, msg_open_fail
+        jmp .print_exit
+.no_ack:
+        mov dx, msg_no_ack
+.print_exit:
+        mov ah, 09h
+        int 21h
+        mov ax, 4C01h
+        int 21h
+
+; build_registration: writes the 30-byte registration header into
+; tx_buffer (Appendix A.3: dest socket 2, dest node host 0, all else 0
+; except checksum FFFFh and length 30). Socket numbers are stored
+; big-endian, hence the 0200h word writes (00 02 on the wire).
+build_registration:
+        push es
+        push cs
+        pop es
+        mov di, tx_buffer
+        mov cx, HDR_SIZE/2
+        xor ax, ax
+        rep stosw
+        pop es
+        mov word [tx_buffer+HDR_CHECKSUM], 0FFFFh
+        mov word [tx_buffer+HDR_LENGTH], 1E00h  ; 30, big-endian
+        mov word [tx_buffer+HDR_DEST_SOCKET], 0200h
+        mov word [tx_buffer+HDR_SRC_SOCKET], 0200h
+        ret
+
+; skip_spaces: SI -> command tail; returns AL = current char.
+skip_spaces:
+        mov al, [si]
+        cmp al, ' '
+        jne .done
+        inc si
+        jmp skip_spaces
+.done:
+        ret
+
+; parse_ipv4: parses a.b.c.d at SI into server_ip (network order).
+; Advances SI past the address. CF set on malformed input.
+parse_ipv4:
+        mov di, server_ip
+        mov cx, 4
+.octet:
+        call parse_number         ; AX = value, SI advanced
+        jc .bad
+        cmp ax, 255
+        ja .bad
+        mov [di], al
+        inc di
+        dec cx
+        cmp cx, 0
+        je .done
+        cmp byte [si], '.'
+        jne .bad
+        inc si
+        jmp .octet
+.done:
+        clc
+        ret
+.bad:
+        stc
+        ret
+
+; parse_number: decimal number at SI -> AX. Stops at the first
+; non-digit. CF set if there were no digits at all.
+parse_number:
+        xor ax, ax
+        xor dx, dx                ; DX = "saw a digit" flag
+.digit:
+        mov bl, [si]
+        cmp bl, '0'
+        jb .done
+        cmp bl, '9'
+        ja .done
+        mov dx, 1
+        push dx
+        mov dx, 10
+        mul dx
+        pop dx
+        xor bh, bh
+        sub bl, '0'
+        add ax, bx
+        inc si
+        jmp .digit
+.done:
+        cmp dx, 1
+        je .ok
+        stc
+        ret
+.ok:
+        clc
+        ret

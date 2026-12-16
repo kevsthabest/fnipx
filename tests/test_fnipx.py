@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Unicorn-based tests for FNIPX.COM.
+
+The harness loads FNIPX.COM as a DOS .COM at segment 0x1000 and mocks
+the two interrupt services the TSR depends on:
+
+- INT 21h: print, terminate, terminate-and-stay-resident, and
+  get/set interrupt vector (vectors are kept in emulated memory).
+- INT 2Fh AH=D7h: a mock FNSTACK implementing the draft API contract
+  (query, consumer register, UDP open/send/receive). The mock plays
+  the IPXNET server for the registration handshake: the first UDP
+  send (the registration packet) is answered with a crafted ack whose
+  dest node is the client's server-observed endpoint.
+
+IPX calls after installation are made by far-calling the resident
+entry point with an interrupt-style frame, exactly as a game would
+through INT 7Ah or the INT 2Fh 7A00h entry. The FNSTACK deferred
+callback is invoked the way the contract specifies: a far call with
+BX=token, CX=handle and DS=ES=SS set to a stand-in FNSTACK segment.
+
+Run:  python3 -m pytest tests/ -q      (needs the `unicorn` package)
+"""
+import struct
+import sys
+from collections import deque
+from pathlib import Path
+
+import pytest
+
+unicorn = pytest.importorskip("unicorn")
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR
+from unicorn.x86_const import (
+    UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
+    UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
+    UC_X86_REG_IP, UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES,
+    UC_X86_REG_SS, UC_X86_REG_EFLAGS, UC_X86_REG_AL, UC_X86_REG_AH,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+COM = ROOT / "FNIPX.COM"
+
+TSR_SEG = 0x1000
+GAME_SEG = 0x2000
+STACK_SEG = 0x3000          # stand-in FNSTACK segment for callbacks
+SENTINEL_SEG = 0x4000
+SENTINEL_OFF = 0x0010
+
+SERVER_IP = bytes([192, 168, 2, 10])
+CLIENT_IP = bytes([192, 168, 2, 50])     # as the server observes us
+PEER_IP = bytes([192, 168, 2, 60])
+LOCAL_PORT = 8025
+OUR_NODE = CLIENT_IP + struct.pack(">H", LOCAL_PORT)
+PEER_NODE = PEER_IP + struct.pack(">H", LOCAL_PORT)
+
+GAME_SOCKET = 0x869B
+GAME_SOCKET_WIRE = struct.pack(">H", GAME_SOCKET)   # 86 9B on the wire
+
+
+def lin(seg, off):
+    return (seg << 4) + off
+
+
+def ipx_header(dest_net, dest_node, dest_sock, src_net, src_node,
+               src_sock, payload=b"", ptype=0):
+    total = 30 + len(payload)
+    hdr = struct.pack(">HHBB", 0xFFFF, total, 0, ptype)
+    hdr += dest_net + dest_node + struct.pack(">H", dest_sock)
+    hdr += src_net + src_node + struct.pack(">H", src_sock)
+    return hdr + payload
+
+
+class MockDos:
+    """Interrupt mocks + FNSTACK/IPXNET server simulation."""
+
+    def __init__(self, uc):
+        self.uc = uc
+        self.sent = []              # list of (peer_ip, peer_port, bytes)
+        self.inbound = deque()      # datagrams waiting for UDP receive
+        self.callback = None        # (seg, off) captured at UDP open
+        self.token = 0x1111
+        self.handle = 0x2222
+        self.resident_paragraphs = None
+        self.exit_code = None
+        self.printed = []
+
+    # -- helpers ------------------------------------------------------
+    def read(self, seg, off, size):
+        return self.uc.mem_read(lin(seg, off), size)
+
+    def request_block(self):
+        ds = self.uc.reg_read(UC_X86_REG_DS)
+        si = self.uc.reg_read(UC_X86_REG_SI)
+        return ds, si, self.read(ds, si, 24)
+
+    # -- interrupt dispatch -------------------------------------------
+    def on_intr(self, uc, intno, _data):
+        if intno == 0x21:
+            self.int21()
+        elif intno == 0x2F:
+            self.int2f()
+        elif intno == 0x28:
+            pass
+        else:
+            raise AssertionError(f"unexpected interrupt {intno:#x}")
+
+    def int21(self):
+        uc = self.uc
+        ah = uc.reg_read(UC_X86_REG_AH)
+        if ah == 0x09:                       # print $-terminated string
+            ds = uc.reg_read(UC_X86_REG_DS)
+            dx = uc.reg_read(UC_X86_REG_DX)
+            text = self.read(ds, dx, 128).split(b"$")[0]
+            self.printed.append(text.decode("ascii", "replace"))
+        elif ah == 0x25:                     # set vector
+            al = uc.reg_read(UC_X86_REG_AL)
+            ds = uc.reg_read(UC_X86_REG_DS)
+            dx = uc.reg_read(UC_X86_REG_DX)
+            uc.mem_write(lin(0, al * 4), struct.pack("<HH", dx, ds))
+        elif ah == 0x35:                     # get vector
+            al = uc.reg_read(UC_X86_REG_AL)
+            off, seg = struct.unpack("<HH", self.read(0, al * 4, 4))
+            uc.reg_write(UC_X86_REG_BX, off)
+            uc.reg_write(UC_X86_REG_ES, seg)
+        elif ah == 0x31:                     # go resident
+            self.resident_paragraphs = uc.reg_read(UC_X86_REG_DX)
+            uc.emu_stop()
+        elif ah == 0x4C:                     # exit
+            self.exit_code = uc.reg_read(UC_X86_REG_AL)
+            uc.emu_stop()
+        else:
+            raise AssertionError(f"unmocked INT 21h AH={ah:#x}")
+
+    def int2f(self):
+        uc = self.uc
+        ax = uc.reg_read(UC_X86_REG_AX)
+        if ax == 0xD7FF:                     # FNSTACK query
+            uc.reg_write(UC_X86_REG_DX, 0x0100)
+            uc.reg_write(UC_X86_REG_SI, 1500)
+            return
+        ah = uc.reg_read(UC_X86_REG_AH)
+        assert ah == 0xD7, f"unmocked INT 2Fh AX={ax:#x}"
+        al = uc.reg_read(UC_X86_REG_AL)
+        if al == 0x02:                       # register consumer
+            assert uc.reg_read(UC_X86_REG_CX) == 1, "FNIPX is consumer 1"
+            uc.reg_write(UC_X86_REG_BX, self.token)
+            uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0x10:                     # UDP open
+            ds, si, blk = self.request_block()
+            cb_off, cb_seg = struct.unpack_from("<HH", blk, 20)
+            self.callback = (cb_seg, cb_off)
+            uc.reg_write(UC_X86_REG_CX, self.handle)
+            uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0x12:                     # UDP send
+            ds, si, blk = self.request_block()
+            length = struct.unpack_from("<H", blk, 16)[0]
+            peer_port = struct.unpack_from("<H", blk, 6)[0]
+            peer_ip = blk[8:12]
+            data_ptr = struct.unpack_from("<HH", blk, 12)
+            data = self.read(data_ptr[1], data_ptr[0], length)
+            self.sent.append((peer_ip, peer_port, bytes(data)))
+            if len(self.sent) == 1:
+                # The registration packet: answer as the IPXNET
+                # server would (SPEC Appendix A.3).
+                ack = ipx_header(b"\0" * 4, OUR_NODE, 2,
+                                 struct.pack(">I", 1), b"\0" * 4 + struct.pack(">H", 213), 2)
+                self.inbound.append(ack)
+            uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0x13:                     # UDP receive
+            ds, si, blk = self.request_block()
+            if not self.inbound:
+                uc.reg_write(UC_X86_REG_AX, 0xFF06)   # would block
+                return
+            data = self.inbound.popleft()
+            data_ptr = struct.unpack_from("<HH", blk, 12)
+            uc.mem_write(lin(data_ptr[1], data_ptr[0]), data)
+            uc.mem_write(lin(ds, si + 18), struct.pack("<H", len(data)))
+            uc.reg_write(UC_X86_REG_AX, 0)
+        else:
+            raise AssertionError(f"unmocked FNSTACK function AL={al:#x}")
+
+
+class Harness:
+    def __init__(self):
+        self.uc = Uc(UC_ARCH_X86, UC_MODE_16)
+        self.uc.mem_map(0, 2 * 1024 * 1024)
+        self.mock = MockDos(self.uc)
+        self.uc.hook_add(UC_HOOK_INTR, self.mock.on_intr)
+        com = COM.read_bytes()
+        self.uc.mem_write(lin(TSR_SEG, 0x100), com)
+        # PSP command tail: " 192.168.2.10"
+        tail = b" 192.168.2.10\r"
+        self.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail) - 1]) + tail)
+        self._set_seg_regs(TSR_SEG)
+        self.uc.reg_write(UC_X86_REG_SP, 0xFFFE)
+
+    def _set_seg_regs(self, seg):
+        for reg in (UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS):
+            self.uc.reg_write(reg, seg)
+
+    def run_install(self):
+        self.uc.emu_start(lin(TSR_SEG, 0x100), lin(SENTINEL_SEG, SENTINEL_OFF))
+
+    # Call a resident far entry with an interrupt frame (IP, CS, FLAGS)
+    # for ipx_entry_far, or a plain far frame (IP, CS) when retf=True.
+    def far_call(self, seg, off, regs, retf=False):
+        uc = self.uc
+        sp = 0x8000
+        stack_seg = GAME_SEG
+        if retf:
+            frame = struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG)
+        else:
+            frame = struct.pack("<HHH", SENTINEL_OFF, SENTINEL_SEG, 0x0202)
+        uc.mem_write(lin(stack_seg, sp), frame)
+        uc.reg_write(UC_X86_REG_SS, stack_seg)
+        uc.reg_write(UC_X86_REG_SP, sp)
+        for reg, value in regs.items():
+            uc.reg_write(reg, value)
+        # Unicorn resolves the start address through the current CS,
+        # which a previous call's IRET left pointing at the sentinel
+        # segment — set CS to the target segment first.
+        uc.reg_write(UC_X86_REG_CS, seg)
+        uc.emu_start(lin(seg, off), lin(SENTINEL_SEG, SENTINEL_OFF))
+        return {reg: uc.reg_read(reg) for reg in regs}
+
+    def ipx_call(self, function, **regs):
+        """Call IPX through the INT 7Ah vector the installer hooked."""
+        vec = self.uc.mem_read(0x7A * 4, 4)
+        off, seg = struct.unpack("<HH", vec)
+        name_map = {"ax": UC_X86_REG_AX, "cx": UC_X86_REG_CX,
+                    "dx": UC_X86_REG_DX, "si": UC_X86_REG_SI,
+                    "di": UC_X86_REG_DI, "es": UC_X86_REG_ES}
+        all_regs = {UC_X86_REG_BX: function,
+                    UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG}
+        for reg in name_map.values():
+            all_regs.setdefault(reg, 0)
+        for name, value in regs.items():
+            all_regs[name_map[name]] = value
+        out = self.far_call(seg, off, all_regs)
+        return {name: out[reg] for name, reg in name_map.items()}
+
+    def fire_callback(self):
+        """Invoke the FNSTACK deferred callback per the contract."""
+        seg, off = self.mock.callback
+        regs = {UC_X86_REG_BX: self.mock.token, UC_X86_REG_CX: self.mock.handle,
+                UC_X86_REG_DS: STACK_SEG, UC_X86_REG_ES: STACK_SEG}
+        uc = self.uc
+        sp = 0x9000
+        uc.mem_write(lin(STACK_SEG, sp), struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+        uc.reg_write(UC_X86_REG_SS, STACK_SEG)
+        uc.reg_write(UC_X86_REG_SP, sp)
+        for reg, value in regs.items():
+            uc.reg_write(reg, value)
+        uc.reg_write(UC_X86_REG_CS, seg)
+        uc.emu_start(lin(seg, off), lin(SENTINEL_SEG, SENTINEL_OFF))
+
+    # -- game-side helpers ---------------------------------------------
+    def write_game(self, off, data):
+        self.uc.mem_write(lin(GAME_SEG, off), data)
+
+    def read_game(self, off, size):
+        return self.uc.mem_read(lin(GAME_SEG, off), size)
+
+    def make_ecb(self, ecb_off, socket_wire, frags, esr_off=0):
+        """frags: list of (buffer_off, size). ESR stub at esr_off if set."""
+        ecb = bytearray(36 + 6 * len(frags))
+        if esr_off:
+            struct.pack_into("<HH", ecb, 4, esr_off, GAME_SEG)
+        ecb[8] = 0xFF                     # in-use: sending/listening
+        ecb[10:12] = socket_wire
+        struct.pack_into("<H", ecb, 34, len(frags))
+        for i, (buf_off, size) in enumerate(frags):
+            struct.pack_into("<HHH", ecb, 36 + 6 * i, buf_off, GAME_SEG, size)
+        self.write_game(ecb_off, bytes(ecb))
+        return ecb_off
+
+
+@pytest.fixture()
+def installed():
+    h = Harness()
+    h.run_install()
+    assert h.mock.exit_code is None, f"installer exited: {h.mock.printed}"
+    assert h.mock.resident_paragraphs is not None
+    return h
+
+
+def test_install_registers_and_goes_resident(installed):
+    mock = installed.mock
+    assert mock.printed and "registered" in mock.printed[-1]
+    # Exactly one datagram sent: the registration packet (Appendix A.3).
+    assert len(mock.sent) == 1
+    peer_ip, peer_port, data = mock.sent[0]
+    assert peer_ip == SERVER_IP and peer_port == 213
+    assert len(data) == 30
+    assert data[0:2] == b"\xff\xff"                 # checksum
+    assert data[2:4] == b"\x00\x1e"                 # length 30, BE
+    assert data[6:10] == b"\0" * 4                  # dest network 0
+    assert data[10:16] == b"\0" * 6                 # dest node host 0
+    assert data[16:18] == b"\x00\x02"               # dest socket 2
+    assert data[18:22] == b"\0" * 4                 # src network 0
+    assert data[22:28] == b"\0" * 6                 # src node 0
+    assert data[28:30] == b"\x00\x02"               # src socket 2
+    # Resident size is sane for a TSR of this shape.
+    assert 0 < mock.resident_paragraphs * 16 < 8192
+
+
+def test_get_internetwork_address(installed):
+    installed.ipx_call(0x0009, si=0x0600)
+    addr = installed.read_game(0x0600, 10)
+    assert addr[0:4] == b"\0" * 4                   # network 0 (A.3)
+    assert addr[4:10] == OUR_NODE                   # server-observed node
+
+
+def test_open_socket_roundtrip(installed):
+    out = installed.ipx_call(0x0000, dx=0x9B86)     # 0x869B high-low
+    assert out["ax"] & 0xFF == 0
+    assert out["dx"] == 0x9B86
+    out = installed.ipx_call(0x0000, dx=0x9B86)     # again: already open
+    assert out["ax"] & 0xFF == 0xFF
+
+
+def test_receive_completes_listening_ecb(installed):
+    h = installed
+    h.ipx_call(0x0000, dx=0x9B86)
+    # ESR stub: mark a flag byte (CS-relative, since the ESR's DS is
+    # the driver's, not the game's), return far.
+    h.write_game(0x0400, b"\x2e\xc6\x06\x00\x05\xaa\xcb")
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x2000, 512)], esr_off=0x0400)
+    h.ipx_call(0x0004, si=ecb)
+    packet = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                         b"\0" * 4, PEER_NODE, GAME_SOCKET, b"HELLO")
+    h.mock.inbound.append(packet)
+    h.fire_callback()
+    assert h.read_game(0x2000, len(packet)) == packet
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0            # in-use, completion
+    assert done[28:34] == PEER_NODE                 # immediate = source
+    assert h.read_game(0x0500, 1) == b"\xaa"        # ESR ran
+
+
+def test_send_patches_source_and_delivers(installed):
+    h = installed
+    h.ipx_call(0x0000, dx=0x9B86)
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                         b"\xde\xad" * 2, b"\xde\xad" * 3, 0x1234, b"PINGPONG")
+    h.write_game(0x2000, packet)
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x2000, len(packet))])
+    before = len(h.mock.sent)
+    h.ipx_call(0x0003, si=ecb)
+    assert len(h.mock.sent) == before + 1
+    _, _, data = h.mock.sent[-1]
+    assert data[0:2] == b"\xff\xff"
+    assert struct.unpack(">H", data[2:4])[0] == len(packet)
+    assert data[18:22] == b"\0" * 4                 # src network = ours
+    assert data[22:28] == OUR_NODE                  # src node overwritten
+    assert data[28:30] == GAME_SOCKET_WIRE          # src socket from ECB
+    assert data[30:] == b"PINGPONG"
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+
+
+def test_broadcast_self_delivery(installed):
+    h = installed
+    h.ipx_call(0x0000, dx=0x9B86)
+    recv_ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    h.ipx_call(0x0004, si=recv_ecb)
+    packet = ipx_header(b"\0" * 4, b"\xff" * 6, GAME_SOCKET,
+                         b"\0" * 4, OUR_NODE, GAME_SOCKET, b"ANYONE?")
+    h.write_game(0x2000, packet)
+    send_ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x2000, len(packet))])
+    # Immediate address all FFh = broadcast.
+    ecb_bytes = bytearray(h.read_game(send_ecb, 42))
+    ecb_bytes[28:34] = b"\xff" * 6
+    h.write_game(send_ecb, bytes(ecb_bytes))
+    h.ipx_call(0x0003, si=send_ecb)
+    got = h.read_game(0x3000, len(packet))
+    assert got[30:] == b"ANYONE?"
+    assert h.read_game(recv_ecb, 36)[9] == 0
+
+
+def test_ping_is_answered_on_next_foreground_call(installed):
+    h = installed
+    ping = ipx_header(b"\0" * 4, b"\xff" * 6, 2,
+                      b"\0" * 4, PEER_NODE, 2)
+    h.mock.inbound.append(ping)
+    h.fire_callback()
+    before = len(h.mock.sent)
+    h.ipx_call(0x000A)                              # relinquish = service point
+    assert len(h.mock.sent) == before + 1
+    _, _, data = h.mock.sent[-1]
+    assert len(data) == 30
+    assert data[10:16] == PEER_NODE                 # reply to the sender
+    assert data[16:18] == b"\x00\x02"
+    assert data[22:28] == OUR_NODE                  # from us
+    assert data[28:30] == b"\x00\x02"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

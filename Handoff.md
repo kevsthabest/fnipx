@@ -42,6 +42,32 @@ before starting it; leave the result here when you stop.
     Staging UDP lineage. That is the wire FNIPX builds against.
 - Sibling repos: `kevsthabest/fnstack`, `kevsthabest/fndrive`.
 
+## Step 2 first build (2026-12-16)
+
+- `src/fnipx.asm` (NASM, single file) → `FNIPX.COM`: **5,332 bytes,
+  SHA-256 `ef464932c23c4a1b404bb57ae6ef5c1700744d6db9d14b1ca644da057a3a075d`**;
+  resident portion **4,896 bytes** (306 paragraphs, measured at the
+  installer's INT 21h AH=31h call in the test harness).
+- Implemented: INT 7Ah functions 0–5, 8, 9, 0Ah, 0Bh, 0Dh, 10h (SPX
+  check: not installed), 1Ah, reached via INT 7Ah and via the
+  INT 2Fh AX=7A00h far entry; FNSTACK consumer registration + one UDP
+  socket with the contract's deferred callback (one nonblocking
+  receive, ECB completion + ESR in the callback, nothing else);
+  IPXNET registration at load (exactly once; failure exits without
+  going resident); send path with source overwrite, loopback and
+  broadcast self-delivery; ping interception with the reply deferred
+  to the next foreground IPX call, because the callback may not send.
+- Tests: `tests/test_fnipx.py`, Unicorn harness with a mock FNSTACK
+  playing the IPXNET server — **7 passed**: install + registration
+  bytes (A.3), address adoption (network 0, node = observed endpoint),
+  open-socket roundtrip/already-open, receive completing a listening
+  ECB + ESR, send header patching, broadcast self-delivery, ping
+  answered on the next foreground call.
+- Not yet evidence: no run against the real FNSTACK.COM (guest or
+  hardware), no live DOSBox peer (Step 1's A.8 checks), no game.
+  First-build limits are listed in the source header: no AES, shared
+  staging buffers are not reentrant against an ESR that itself sends.
+
 ## Do not redo / do not re-derive
 
 - IPXNET is a client-server relay (DOSBox STARTSERVER, UDP 213) with a
@@ -55,7 +81,7 @@ before starting it; leave the result here when you stop.
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
-| 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | claimed — stacked on the Step 1 branch so Appendix A is in-tree |
+| 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done (below); guest run with the real FNSTACK.COM and the Step 1 live checks still owed |
 
 ## Open items
 
