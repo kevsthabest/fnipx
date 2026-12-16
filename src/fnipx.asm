@@ -32,7 +32,14 @@
 ; ---------------------------------------------------------------------------
 
 FN_AH           equ 0D7h        ; FNSTACK multiplex AH
-FN_QUERY_AX     equ 0D7FFh      ; query function (AL=FFh)
+FN_QUERY_AX     equ 0D700h      ; query is function AL=00h; the resident
+                                ; answers with the signature AX=D7FFh,
+                                ; BX='NF', CX='TS', DX=0100h. (The
+                                ; contract note's "AX=D7FFh" describes
+                                ; that returned signature, not the
+                                ; request — verified against FNSTACK's
+                                ; entry.S and its own _start probe in
+                                ; the 2026-12-16 guest run.)
 FN_REGISTER     equ 02h
 FN_UDP_OPEN     equ 10h
 FN_UDP_SEND     equ 12h
@@ -144,12 +151,16 @@ work_src_off    dw 0            ; running source offset in fragment copies
 ; saved frame through dispatch_bp (see ret_set_* below).
 ; ---------------------------------------------------------------------------
 
+; The far entry and the interrupt entry are the same code path: both
+; are exited with IRET, so both require an interrupt-shaped frame.
+; Interrupt entry gets one from the CPU; far callers build one the
+; documented way — PUSHF then CALL FAR — exactly as games do with
+; real IPX. (An earlier build pushed flags here instead, which
+; reversed the frame order and IRET'd into low memory: found by
+; FNTEST in the guest run, 2026-12-16.)
 ipx_entry_far:
-        pushf
-        jmp ipx_common
-
 int7a_handler:
-        jmp ipx_common          ; interrupt entry: flags already framed
+        jmp ipx_common
 
 ipx_common:
         push ax
@@ -936,9 +947,15 @@ udp_send_tx:
 
 ; udp_recv_rx: one nonblocking receive into rx_buffer.
 ; Returns AX = 0 and BX = length on success, else the FNSTACK error.
+; udp_recv_rx: one receive into rx_buffer. AX on entry = timeout in
+; BIOS ticks (0 = nonblocking). A timed foreground receive is how a
+; consumer pumps FNSTACK: its wait loop services ARP and queued RX
+; between attempts (FNSTACK's wait.S), while a nonblocking poll only
+; drains what deferred service already queued. The callback path
+; must pass 0 — callbacks may never wait.
 udp_recv_rx:
         mov word [request_block+RQ_SIZE], 24
-        mov word [request_block+RQ_TIMEOUT], 0
+        mov word [request_block+RQ_TIMEOUT], ax
         mov ax, [local_port]
         mov [request_block+RQ_LOCALPORT], ax
         mov word [request_block+RQ_DATAPTR], rx_buffer
@@ -976,6 +993,7 @@ fnstack_callback:
         push es
         push cs
         pop ds                    ; DS = ours for the receive + dispatch
+        xor ax, ax                ; timeout 0 — callbacks never wait
         call udp_recv_rx
         cmp ax, 0
         jne .out
@@ -1050,12 +1068,19 @@ install:
         jc .usage
         mov [local_port], ax
 .ports_done:
-        ; --- Probe FNSTACK presence (contract query) ---
+        ; --- Probe FNSTACK presence: query (AL=00h), then verify
+        ; the returned signature, exactly as FNSTACK's own _start
+        ; presence check does. With no resident, DOS returns AL=00h
+        ; and AX stays D700h, which fails the signature test. ---
         mov ax, FN_QUERY_AX
-        mov bx, 4E46h             ; 'NF'
-        mov cx, 5453h             ; 'TS'
         int 2Fh
-        cmp dx, 0100h             ; contract: DX returns version 1.0
+        cmp ax, 0D7FFh
+        jne .no_fnstack
+        cmp bx, 4E46h             ; 'NF'
+        jne .no_fnstack
+        cmp cx, 5453h             ; 'TS'
+        jne .no_fnstack
+        cmp dx, 0100h             ; version 1.0
         jne .no_fnstack
         ; --- Register as consumer 1 (FNIPX) ---
         mov ax, (FN_AH << 8) | FN_REGISTER
@@ -1084,37 +1109,23 @@ install:
         call udp_send_tx
         cmp ax, 0
         jne .no_ack
-        ; --- Wait for the ack, up to ~5 seconds of BIOS ticks. The
-        ; ack may arrive through the callback (which adopts it in
-        ; deliver_packet) or through this polling loop, whichever
-        ; FNSTACK services first; both paths set `registered`. ---
-        push ds
-        xor ax, ax
-        mov ds, ax
-        mov bx, [046Ch]           ; starting tick
-        pop ds
-.wait_ack:
-        cmp byte [registered], 1
-        je .registered_ok
+        ; --- Wait for the ack with ONE timed receive (~5 s). A
+        ; nonblocking poll would starve here: while the installer
+        ; runs in the foreground, DOS is never idle, so nothing else
+        ; pumps FNSTACK's receive ring into the queue — but the
+        ; stack's timed-wait loop services RX between attempts.
+        ; The callback may still adopt the ack first (during the
+        ; send above, or during this wait's service passes); both
+        ; paths set `registered`. ---
+        mov ax, 91                ; ~5 s at 18.2 Hz
         call udp_recv_rx
         cmp ax, 0
-        jne .no_packet
-        push bx
+        jne .ack_wait_done
         mov si, rx_buffer
-        call deliver_packet
-        pop bx
-.no_packet:
+        call deliver_packet       ; BX = length from udp_recv_rx
+.ack_wait_done:
         cmp byte [registered], 1
-        je .registered_ok
-        push ds
-        xor ax, ax
-        mov ds, ax
-        mov ax, [046Ch]
-        pop ds
-        sub ax, bx
-        cmp ax, 91                ; ~5 s at 18.2 Hz
-        jb .wait_ack
-        jmp .no_ack
+        jne .no_ack
 .registered_ok:
         ; --- Hook INT 7Ah and INT 2Fh ---
         mov ax, 352Fh

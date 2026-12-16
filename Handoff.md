@@ -44,9 +44,10 @@ before starting it; leave the result here when you stop.
 
 ## Step 2 first build (2026-12-16)
 
-- `src/fnipx.asm` (NASM, single file) → `FNIPX.COM`: **5,342 bytes,
-  SHA-256 `d91878f63db9e64787a54bb8071479731ec03c8b372ea08d6a5b74a5cf3ca96a`**
-  (rebuilt with DOSBox-style ECB in-use marking on listen/send);
+- `src/fnipx.asm` (NASM, single file) → `FNIPX.COM`: **5,317 bytes,
+  SHA-256 `965d2653bb666cfa9bcd559ff2f4f9bc8f38afe006432f44ecdb01f6ff4e158d`**
+  (current build; the guest-run section below records what changed
+  since the first build and why);
   resident portion **4,896 bytes** (306 paragraphs, measured at the
   installer's INT 21h AH=31h call in the test harness).
 - Implemented: INT 7Ah functions 0–5, 8, 9, 0Ah, 0Bh, 0Dh, 10h (SPX
@@ -75,18 +76,64 @@ before starting it; leave the result here when you stop.
   (0.3j), and 0.3k fixed the FreeCOM command-tail failure Luna found
   there — direct FNBENCH.COM invocation now works, which the FNIPX
   guest run relies on.
-- Guest run prepared, not yet run: `tools/ipxnet_server.py` (an
-  Appendix A IPXNET core, pure `handle_datagram`, + UDP wrapper;
-  7 core tests pass — this sandbox blocks loopback UDP sends, so the
-  wrapper is exercised by the guest run itself), `guest/FNTEST.ASM`
-  → FNTEST.COM (1,551 bytes, SHA-256
-  `a65e8457f9e8702c5dc478006be7542258a3a3ca029d627af9b86d688a36e839`),
-  `guest/host_peer.py` (frame-level ARP/UDP bridge + IPXNET core +
-  host client playing the second game), `guest/run.sh` and
-  `guest/README.md` (topology, inputs, pass criteria: guest log
-  `FNTEST PASS` + host log `HOSTPEER PASS`). Running it is a
-  script-bearing guest stage and waits on the owner's typed go in
-  this chat.
+- Guest run prepared: `tools/ipxnet_server.py` (an Appendix A
+  IPXNET core, pure `handle_datagram`, + UDP wrapper; 7 core tests
+  pass — this sandbox blocks loopback UDP sends, so the wrapper is
+  exercised by the guest run itself), `guest/FNTEST.ASM` →
+  FNTEST.COM, `guest/host_peer.py` (frame-level ARP/UDP bridge +
+  IPXNET core + host client playing the second game), `guest/run.sh`
+  and `guest/README.md` (topology, inputs, pass criteria).
+
+## Step 2 guest run — PASS (2026-12-16)
+
+Run with the owner's typed go, in this chat. QEMU/FreeDOS guest
+(FerricDOS boot image, Crynwr NE2000 at INT 60h), real FNSTACK
+0.3k binary as FNBENCH.COM (SHA-256
+`a4916b227bfad9dccee90a05c9ce6bd20277de5de9b9f0ec8e78c112c457611d`,
+configured 192.0.2.2 / peer 192.0.2.1), FNIPX.COM 5,317 bytes
+(SHA-256 `965d2653bb666cfa9bcd559ff2f4f9bc8f38afe006432f44ecdb01f6ff4e158d`),
+FNTEST.COM 1,556 bytes (SHA-256
+`fd35bda1c2c0ae9129adff30779ff773d2c2f26533595d70bf9c37ded32afb6a`).
+Guest image as run: SHA-256
+`8c17582ec274a0169d46634287619476ce4e249a3f3680253f061cd3efc98cb0`.
+Full logs: `guest/evidence-2026-12-16/guest.log` and
+`guest/evidence-2026-12-16/host_peer.log`.
+
+- Guest: FNIPX registered with the server (address adopted through
+  the real stack), then FNTEST — driving IPX only through the far
+  entry, as a game does — printed ADDR OK, BCAST OK (host client's
+  discovery broadcast received via FNSTACK callback), REPLY OK
+  (unicast answer sent), UNICAST OK (host's DONE received), PASS.
+- Host: guest registered in slot 1, discovery answered, DONE sent,
+  HOSTPEER PASS. Broadcast and unicast relay both directions are
+  now proven against the real FNSTACK; the peer was the Appendix A
+  core, not DOSBox — the A.8 live checks remain owed.
+
+Three findings from the run, each fixed and regression-tested:
+
+1. **Contract query wording vs implementation.** The contract
+   note's "Query: AX=D7FFh" describes the *returned signature*;
+   FNSTACK's resident (entry.S, and its own _start probe) takes the
+   query as AL=00h and returns AX=D7FFh, BX='NF', CX='TS',
+   DX=0100h. FNIPX's probe now matches the implementation. Flagged
+   here for the FNSTACK seat: the contract doc should say so.
+2. **Foreground consumers must use timed receives to pump the
+   stack.** FNIPX's installer first waited with nonblocking polls
+   and starved: in the foreground DOS is never idle, so nothing
+   services FNSTACK's receive ring into the consumer queue. A timed
+   receive (timeout in ticks) makes FNSTACK's own wait loop service
+   RX between attempts (its wait.S: "UDP waits also need ARP and
+   queued RX progress"). The installer now waits on one 91-tick
+   timed receive; callbacks still pass timeout 0, as required.
+   Worth a line in the contract for other consumers.
+3. **FNIPX far-entry frame bug (ours).** The far entry pushed
+   flags before joining the common path, reversing the interrupt
+   frame so the exit IRET landed in low memory; FNTEST's first
+   far call died silently in the guest. The far entry now shares
+   the interrupt entry exactly (callers PUSHF + CALL FAR, the
+   documented IPX convention), FNTEST calls it that way, and
+   `test_far_entry_call_like_a_game` covers the path the INT-only
+   tests could not see. 15 tests green after the fixes.
 
 ## Do not redo / do not re-derive
 
@@ -101,7 +148,7 @@ before starting it; leave the result here when you stop.
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
-| 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done (below); guest run with the real FNSTACK.COM and the Step 1 live checks still owed |
+| 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 
 ## Open items
 

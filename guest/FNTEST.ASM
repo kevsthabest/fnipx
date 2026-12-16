@@ -41,6 +41,7 @@ start:
         mov si, addr_buf
         push cs
         pop es
+        pushf
         call far [ipx_entry]
         cmp word [addr_buf], 0          ; network must be 0 (A.3)
         jne fail_addr
@@ -60,6 +61,7 @@ start:
         mov bx, 0
         mov al, 0                       ; short-lived longevity
         mov dx, 9B86h                   ; 0x869B in high-low order
+        pushf
         call far [ipx_entry]
         cmp al, 0
         jne fail_open
@@ -87,6 +89,7 @@ start:
         mov si, ecb2
         push cs
         pop es
+        pushf
         call far [ipx_entry]
         cmp byte [ecb2 + ECB_COMPLETION], 0
         jne fail_reply
@@ -123,6 +126,7 @@ post_listen:
         mov word [ecb + ECB_FRAGS + 4], 600
         mov bx, 4
         mov si, ecb
+        pushf
         call far [ipx_entry]
         ret
 
@@ -142,6 +146,7 @@ wait_ecb:
         push cx
         push dx
         mov bx, 0Ah
+        pushf
         call far [ipx_entry]
         pop dx
         pop cx

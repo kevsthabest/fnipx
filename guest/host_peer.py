@@ -49,7 +49,14 @@ def checksum(data):
     return (~total) & 0xFFFF
 
 
+_ip_id = [0x1000]
+
+
 def udp_frame(src_ip, src_port, dst_ip, dst_port, payload, dst_mac):
+    # Identification increments and the DF flag is set, matching the
+    # frame shape FNSTACK's own guest peer (vpeer.py) proved against
+    # this stack build.
+    _ip_id[0] += 1
     udp_len = 8 + len(payload)
     pseudo = (socket.inet_aton(src_ip) + socket.inet_aton(dst_ip)
               + struct.pack(">BBH", 0, 17, udp_len))
@@ -57,16 +64,17 @@ def udp_frame(src_ip, src_port, dst_ip, dst_port, payload, dst_mac):
     udp_sum = checksum(pseudo + udp_hdr + payload)
     udp_hdr = struct.pack(">HHHH", src_port, dst_port, udp_len, udp_sum)
     ip_len = 20 + udp_len
-    ip_hdr = struct.pack(">BBHHHBBH", 0x45, 0, ip_len, 0x1000, 0, 64, 17, 0)
+    ip_hdr = struct.pack(">BBHHHBBH", 0x45, 0, ip_len, _ip_id[0], 0x4000,
+                         64, 17, 0)
     ip_hdr += socket.inet_aton(src_ip) + socket.inet_aton(dst_ip)
     ip_sum = checksum(ip_hdr)
-    ip_hdr = struct.pack(">BBHHHBBH", 0x45, 0, ip_len, 0x1000, 0, 64, 17,
-                         ip_sum)
+    ip_hdr = struct.pack(">BBHHHBBH", 0x45, 0, ip_len, _ip_id[0], 0x4000,
+                         64, 17, ip_sum)
     ip_hdr += socket.inet_aton(src_ip) + socket.inet_aton(dst_ip)
     return dst_mac + HOST_MAC + struct.pack(">H", 0x0800) + ip_hdr + udp_hdr + payload
 
 
-def ipx_packet(dest_node, dest_socket, src_node, src_socket, payload):
+def ipx_packet(dest_node, dest_socket, src_node, src_socket, payload=b""):
     total = 30 + len(payload)
     pkt = struct.pack(">HHBB", 0xFFFF, total, 0, 0)
     pkt += b"\x00" * 4 + dest_node + struct.pack(">H", dest_socket)
@@ -120,6 +128,8 @@ class Bridge:
             elif dest[0] == GUEST_IP:
                 frame = udp_frame(HOST_IP, IPXNET_PORT, dest[0], dest[1],
                                   payload, self.guest_mac)
+                log(f"-> guest UDP :{dest[1]} {len(payload)} bytes "
+                    f"{payload[:16].hex()}")
                 self.send_frame(frame)
             else:
                 log(f"core send to unexpected endpoint {dest}, dropped")
@@ -163,6 +173,8 @@ class Bridge:
         udp_len = struct.unpack(">H", ip[ihl + 4:ihl + 6])[0]
         payload = ip[ihl + 8:ihl + udp_len]
         if dst_ip == HOST_IP and dst_port == IPXNET_PORT:
+            log(f"<- guest UDP {src_ip}:{src_port} {len(payload)} bytes "
+                f"{payload[:16].hex()}")
             sends = self.core.handle_datagram(payload, (src_ip, src_port))
             self.deliver(sends)
         else:
