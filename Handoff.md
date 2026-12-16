@@ -149,6 +149,36 @@ Three findings from the run, each fixed and regression-tested:
 |---|---|---|---|---|
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
+| 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest still owed |
+
+## Hardware findings fix (2026-12-16)
+
+For the two findings the FNSTACK seat filed from the DynaBook
+bench (recorded on `agent/fnstack/hardware-findings`):
+
+- **Finding 1 — cleanup leak.** Every install exit after a
+  successful FNSTACK registration now releases what it holds, in
+  the only order the stack accepts: UDP close (AL=11h) first, then
+  consumer unregister (AL=03h). Covered exits: UDP open failure,
+  registration send failure (a new, distinct message — it used to
+  fall through to the no-ack message), and the no-ack exit. The
+  registration-failure exit is unchanged: nothing is held yet.
+- **Finding 2 — wait budget.** The hypothesis the fix takes is the
+  one the finding names: send/receive discipline against real ARP
+  and Wi-Fi latency. FNSTACK's timed waits cap at 32,768 attempts
+  and can return FF07h before a slow exchange completes, and the
+  old send path used nonblocking calls with a fast INT 28h loop.
+  `udp_send_tx` now uses ~1 s timed slices inside a ~3 s
+  BIOS-tick-bounded outer loop, retrying on FF06h and FF07h; the
+  ack wait keeps its ~5 s budget as an outer tick loop over ~1 s
+  timed-receive slices instead of one call. Root cause on hardware
+  is not proven by this — the retest is the proof, and it is owed.
+- Verification (this seat, firsthand): the patch applies clean to
+  `agent/fnipx/step2-shim`; the rebuilt FNIPX.COM (5,513 bytes,
+  SHA-256 `85d954b6de3ad030bea7723e9db42c2d5909dfdda30f2345e84cbee9f99ad7f6`)
+  is byte-identical to the binary shipped with the patch; the full
+  suite is 19 green (4 new regression tests for the two findings);
+  as a canary, all 4 new tests fail against the pre-patch binary.
 
 ## Open items
 

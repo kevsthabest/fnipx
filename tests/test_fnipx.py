@@ -82,6 +82,15 @@ class MockDos:
         self.resident_paragraphs = None
         self.exit_code = None
         self.printed = []
+        self.open_error = 0
+        self.send_wouldblock_count = 0
+        self.send_timeout_count = 0
+        self.recv_timeout_count = 0
+        self.suppress_ack = False
+        self.unregistered = False
+        self.udp_closed = False
+        self.teardown_order = []
+        self.send_timeouts_seen = []
 
     # -- helpers ------------------------------------------------------
     def read(self, seg, off, size):
@@ -99,7 +108,8 @@ class MockDos:
         elif intno == 0x2F:
             self.int2f()
         elif intno == 0x28:
-            pass
+            tick = struct.unpack("<H", self.read(0, 0x046C, 2))[0]
+            self.uc.mem_write(lin(0, 0x046C), struct.pack("<H", (tick + 1) & 0xFFFF))
         else:
             raise AssertionError(f"unexpected interrupt {intno:#x}")
 
@@ -150,21 +160,46 @@ class MockDos:
             assert uc.reg_read(UC_X86_REG_CX) == 1, "FNIPX is consumer 1"
             uc.reg_write(UC_X86_REG_BX, self.token)
             uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0x03:                     # unregister consumer
+            assert uc.reg_read(UC_X86_REG_BX) == self.token
+            self.unregistered = True
+            self.teardown_order.append("unregister")
+            uc.reg_write(UC_X86_REG_AX, 0)
         elif al == 0x10:                     # UDP open
+            if self.open_error:
+                uc.reg_write(UC_X86_REG_AX, self.open_error)
+                return
             ds, si, blk = self.request_block()
             cb_off, cb_seg = struct.unpack_from("<HH", blk, 20)
             self.callback = (cb_seg, cb_off)
             uc.reg_write(UC_X86_REG_CX, self.handle)
             uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0x11:                     # UDP close
+            assert uc.reg_read(UC_X86_REG_BX) == self.token
+            assert uc.reg_read(UC_X86_REG_CX) == self.handle
+            self.udp_closed = True
+            self.callback = None
+            self.teardown_order.append("udp_close")
+            uc.reg_write(UC_X86_REG_AX, 0)
         elif al == 0x12:                     # UDP send
             ds, si, blk = self.request_block()
+            timeout = struct.unpack_from("<H", blk, 2)[0]
+            self.send_timeouts_seen.append(timeout)
+            if self.send_wouldblock_count > 0:
+                self.send_wouldblock_count -= 1
+                uc.reg_write(UC_X86_REG_AX, 0xFF06)
+                return
+            if self.send_timeout_count > 0:
+                self.send_timeout_count -= 1
+                uc.reg_write(UC_X86_REG_AX, 0xFF07)
+                return
             length = struct.unpack_from("<H", blk, 16)[0]
             peer_port = struct.unpack_from("<H", blk, 6)[0]
             peer_ip = blk[8:12]
             data_ptr = struct.unpack_from("<HH", blk, 12)
             data = self.read(data_ptr[1], data_ptr[0], length)
             self.sent.append((peer_ip, peer_port, bytes(data)))
-            if len(self.sent) == 1:
+            if len(self.sent) == 1 and not self.suppress_ack:
                 # The registration packet: answer as the IPXNET
                 # server would (SPEC Appendix A.3).
                 ack = ipx_header(b"\0" * 4, OUR_NODE, 2,
@@ -173,6 +208,10 @@ class MockDos:
             uc.reg_write(UC_X86_REG_AX, 0)
         elif al == 0x13:                     # UDP receive
             ds, si, blk = self.request_block()
+            if self.recv_timeout_count > 0:
+                self.recv_timeout_count -= 1
+                uc.reg_write(UC_X86_REG_AX, 0xFF07)
+                return
             if not self.inbound:
                 uc.reg_write(UC_X86_REG_AX, 0xFF06)   # would block
                 return
@@ -423,3 +462,46 @@ def test_ping_is_answered_on_next_foreground_call(installed):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# Hardware Finding 1 & Finding 2 regression tests (2026-12-16)
+# ---------------------------------------------------------------------------
+
+def test_open_fail_unregisters_consumer():
+    """Finding 1: UDP open failure must unregister the FNSTACK consumer."""
+    h = Harness()
+    h.mock.open_error = 0xFF05
+    h.run_install()
+    assert h.mock.exit_code == 1
+    assert h.mock.resident_paragraphs is None
+    assert h.mock.teardown_order == ["unregister"]
+
+
+def test_no_ack_closes_socket_and_unregisters():
+    """Finding 1: registration timeout must close UDP socket then unregister."""
+    h = Harness()
+    h.mock.suppress_ack = True
+    h.run_install()
+    assert h.mock.exit_code == 1
+    assert h.mock.resident_paragraphs is None
+    assert h.mock.teardown_order == ["udp_close", "unregister"]
+
+
+def test_send_uses_timed_wait_and_retries_across_slow_arp():
+    """Finding 2: udp_send_tx must pass RQ_TIMEOUT > 0 and survive slow ARP."""
+    h = Harness()
+    h.mock.send_timeout_count = 5
+    h.run_install()
+    assert h.mock.resident_paragraphs is not None
+    assert len(h.mock.sent) == 1
+    assert all(t > 0 for t in h.mock.send_timeouts_seen)
+
+
+def test_ack_wait_survives_early_fnstack_attempt_timeout():
+    """Finding 2: installer must keep waiting across BIOS ticks if wait.S returns FF07h early."""
+    h = Harness()
+    h.mock.recv_timeout_count = 4
+    h.run_install()
+    assert h.mock.resident_paragraphs is not None
+    assert h.mock.exit_code is None

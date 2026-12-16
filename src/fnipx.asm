@@ -41,10 +41,13 @@ FN_QUERY_AX     equ 0D700h      ; query is function AL=00h; the resident
                                 ; entry.S and its own _start probe in
                                 ; the 2026-12-16 guest run.)
 FN_REGISTER     equ 02h
+FN_UNREGISTER   equ 03h
 FN_UDP_OPEN     equ 10h
+FN_UDP_CLOSE    equ 11h
 FN_UDP_SEND     equ 12h
 FN_UDP_RECV     equ 13h
 FN_ERR_WOULDBLOCK equ 0FF06h
+FN_ERR_TIMEOUT  equ 0FF07h
 
 IPX_MAX_PACKET  equ 1424        ; Appendix A.1 (IPXBUFFERSIZE)
 MAX_SOCKETS     equ 16
@@ -915,8 +918,11 @@ service_ping:
 ; yielding through DOS idle between attempts, per the contract's
 ; retry note. Returns AX = 0 on success, else the FNSTACK error.
 udp_send_tx:
+        ; Use FNSTACK's timed foreground wait (RQ_TIMEOUT > 0) so wait.S
+        ; pumps ARP and queued RX, wrapped in a BIOS-tick-bounded outer loop
+        ; because wait.S's 32,768-attempt cap can return FF07h early on fast
+        ; CPUs before a real Wi-Fi ARP exchange completes (Finding 2).
         mov word [request_block+RQ_SIZE], 24
-        mov word [request_block+RQ_TIMEOUT], 0
         mov ax, [local_port]
         mov [request_block+RQ_LOCALPORT], ax
         mov ax, [server_port]
@@ -928,21 +934,44 @@ udp_send_tx:
         mov word [request_block+RQ_DATAPTR], tx_buffer
         mov word [request_block+RQ_DATAPTR+2], cs
         mov [request_block+RQ_CAPACITY], bx
-        mov cx, 200               ; bounded ARP retry budget
+        push dx
+        push di
+        call read_bios_tick       ; AX = start tick (0040:006C)
+        mov dx, ax
+        mov di, 200               ; safety iteration cap if BIOS ticks stop
 .retry:
-        push cx
+        mov word [request_block+RQ_TIMEOUT], 18  ; ~1 s slice per FNSTACK wait
         mov si, request_block
         mov bx, [fn_token]
         mov cx, [udp_handle]
         mov ax, (FN_AH << 8) | FN_UDP_SEND
         int 2Fh
-        pop cx
         cmp ax, FN_ERR_WOULDBLOCK
+        je .wait_more
+        cmp ax, FN_ERR_TIMEOUT
         jne .done
-        int 28h                   ; DOS idle: let FNSTACK service ARP
-        loop .retry
-        mov ax, FN_ERR_WOULDBLOCK
+.wait_more:
+        int 28h                   ; DOS idle: service ARP/RX if needed
+        push ax
+        call read_bios_tick
+        sub ax, dx                ; elapsed ticks (unsigned wrap-safe)
+        cmp ax, 54                ; ~3 s overall ARP + send budget
+        pop ax
+        jae .done
+        dec di
+        jnz .retry
 .done:
+        pop di
+        pop dx
+        ret
+
+; read_bios_tick: returns low 16 bits of BIOS tick counter (0040:006C) in AX.
+read_bios_tick:
+        push ds
+        xor ax, ax
+        mov ds, ax
+        mov ax, [046Ch]
+        pop ds
         ret
 
 ; udp_recv_rx: one nonblocking receive into rx_buffer.
@@ -1044,6 +1073,7 @@ msg_no_fnstack  db 'FNIPX: FNSTACK is not loaded.', 13, 10, '$'
 msg_usage       db 'Usage: FNIPX <server-ipv4> [server-port] [local-port]', 13, 10, '$'
 msg_reg_fail    db 'FNIPX: FNSTACK consumer registration failed.', 13, 10, '$'
 msg_open_fail   db 'FNIPX: FNSTACK UDP open failed.', 13, 10, '$'
+msg_send_fail   db 'FNIPX: registration send failed (ARP/peer/link error).', 13, 10, '$'
 msg_no_ack      db 'FNIPX: no registration reply from the IPXNET server.', 13, 10, '$'
 msg_installed   db 'FNIPX: registered with the IPXNET server.', 13, 10, '$'
 
@@ -1108,24 +1138,41 @@ install:
         mov bx, HDR_SIZE
         call udp_send_tx
         cmp ax, 0
-        jne .no_ack
-        ; --- Wait for the ack with ONE timed receive (~5 s). A
-        ; nonblocking poll would starve here: while the installer
-        ; runs in the foreground, DOS is never idle, so nothing else
-        ; pumps FNSTACK's receive ring into the queue — but the
-        ; stack's timed-wait loop services RX between attempts.
-        ; The callback may still adopt the ack first (during the
-        ; send above, or during this wait's service passes); both
-        ; paths set `registered`. ---
-        mov ax, 91                ; ~5 s at 18.2 Hz
-        call udp_recv_rx
-        cmp ax, 0
-        jne .ack_wait_done
-        mov si, rx_buffer
-        call deliver_packet       ; BX = length from udp_recv_rx
-.ack_wait_done:
+        jne .send_fail
+        ; --- Wait for the ack across ~5 s (91 BIOS ticks). Wrap FNSTACK's
+        ; timed receive in an outer BIOS-tick loop because wait.S's 32,768-
+        ; attempt limit can return FF07h early on fast CPUs (Finding 2). ---
+        call read_bios_tick
+        mov dx, ax                ; DX = start tick
+        mov di, 200               ; fallback cap if BIOS ticks are frozen
+.ack_wait_loop:
         cmp byte [registered], 1
-        jne .no_ack
+        je .registered_ok
+        push dx
+        push di
+        mov ax, 18                ; ~1 s slice per FNSTACK wait
+        call udp_recv_rx
+        pop di
+        pop dx
+        cmp ax, 0
+        jne .ack_check_time
+        mov si, rx_buffer
+        push dx
+        push di
+        call deliver_packet       ; BX = length from udp_recv_rx
+        pop di
+        pop dx
+        cmp byte [registered], 1
+        je .registered_ok
+.ack_check_time:
+        int 28h
+        call read_bios_tick
+        sub ax, dx
+        cmp ax, 91                ; ~5 s total budget
+        jae .no_ack
+        dec di
+        jnz .ack_wait_loop
+        jmp .no_ack
 .registered_ok:
         ; --- Hook INT 7Ah and INT 2Fh ---
         mov ax, 352Fh
@@ -1166,15 +1213,42 @@ install:
         mov dx, msg_reg_fail
         jmp .print_exit
 .open_fail:
+        call .cleanup_fnstack
         mov dx, msg_open_fail
         jmp .print_exit
+.send_fail:
+        call .cleanup_fnstack
+        mov dx, msg_send_fail
+        jmp .print_exit
 .no_ack:
+        call .cleanup_fnstack
         mov dx, msg_no_ack
 .print_exit:
         mov ah, 09h
         int 21h
         mov ax, 4C01h
         int 21h
+
+; Release any FNSTACK resources acquired before an install failure so
+; retries and FNSTACK /T are never blocked by leaked handles or dangling
+; callbacks into freed memory (Finding 1).
+.cleanup_fnstack:
+        cmp word [udp_handle], 0
+        je .skip_close
+        mov bx, [fn_token]
+        mov cx, [udp_handle]
+        mov ax, (FN_AH << 8) | FN_UDP_CLOSE
+        int 2Fh
+        mov word [udp_handle], 0
+.skip_close:
+        cmp word [fn_token], 0
+        je .skip_unreg
+        mov bx, [fn_token]
+        mov ax, (FN_AH << 8) | FN_UNREGISTER
+        int 2Fh
+        mov word [fn_token], 0
+.skip_unreg:
+        ret
 
 ; build_registration: writes the 30-byte registration header into
 ; tx_buffer (Appendix A.3: dest socket 2, dest node host 0, all else 0
