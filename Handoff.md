@@ -44,8 +44,9 @@ before starting it; leave the result here when you stop.
 
 ## Step 2 first build (2026-12-16)
 
-- `src/fnipx.asm` (NASM, single file) → `FNIPX.COM`: **5,332 bytes,
-  SHA-256 `ef464932c23c4a1b404bb57ae6ef5c1700744d6db9d14b1ca644da057a3a075d`**;
+- `src/fnipx.asm` (NASM, single file) → `FNIPX.COM`: **5,342 bytes,
+  SHA-256 `d91878f63db9e64787a54bb8071479731ec03c8b372ea08d6a5b74a5cf3ca96a`**
+  (rebuilt with DOSBox-style ECB in-use marking on listen/send);
   resident portion **4,896 bytes** (306 paragraphs, measured at the
   installer's INT 21h AH=31h call in the test harness).
 - Implemented: INT 7Ah functions 0–5, 8, 9, 0Ah, 0Bh, 0Dh, 10h (SPX
@@ -67,6 +68,25 @@ before starting it; leave the result here when you stop.
   hardware), no live DOSBox peer (Step 1's A.8 checks), no game.
   First-build limits are listed in the source header: no AES, shared
   staging buffers are not reentrant against an ESR that itself sends.
+- Contract re-checked 2026-12-16 against FNSTACK 0.3k head: no drift
+  affecting the shim (same query/register/UDP/callback semantics;
+  "local port 8024 is reserved" and the fixed-peer rule unchanged).
+  FNSTACK's own guest run has since PASSED in the FNSTACK chat
+  (0.3j), and 0.3k fixed the FreeCOM command-tail failure Luna found
+  there — direct FNBENCH.COM invocation now works, which the FNIPX
+  guest run relies on.
+- Guest run prepared, not yet run: `tools/ipxnet_server.py` (an
+  Appendix A IPXNET core, pure `handle_datagram`, + UDP wrapper;
+  7 core tests pass — this sandbox blocks loopback UDP sends, so the
+  wrapper is exercised by the guest run itself), `guest/FNTEST.ASM`
+  → FNTEST.COM (1,551 bytes, SHA-256
+  `a65e8457f9e8702c5dc478006be7542258a3a3ca029d627af9b86d688a36e839`),
+  `guest/host_peer.py` (frame-level ARP/UDP bridge + IPXNET core +
+  host client playing the second game), `guest/run.sh` and
+  `guest/README.md` (topology, inputs, pass criteria: guest log
+  `FNTEST PASS` + host log `HOSTPEER PASS`). Running it is a
+  script-bearing guest stage and waits on the owner's typed go in
+  this chat.
 
 ## Do not redo / do not re-derive
 

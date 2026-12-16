@@ -474,6 +474,9 @@ do_get_address:
 ; table; completion happens in deliver_packet.
 ; ---------------------------------------------------------------------------
 do_listen:
+        ; Mark the ECB in-use as listening, as DOSBox does — games
+        ; poll this flag to learn when a packet has landed.
+        mov byte [es:si+ECB_INUSE], 0FEh
         mov ax, [listen_count]
         cmp ax, MAX_LISTEN
         jae .full
@@ -539,6 +542,7 @@ do_cancel:
 do_send_packet:
         mov [work_ecb_seg], es
         mov [work_ecb_off], si
+        mov byte [es:si+ECB_INUSE], 0FFh  ; sending, as DOSBox marks it
         call gather_fragments     ; AX = total length, CF = too big
         jc .malformed
         mov bx, ax                ; BX = packet length
