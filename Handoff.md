@@ -147,7 +147,26 @@ Three findings from the run, each fixed and regression-tested:
 
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
-| 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
+| 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A); live checks under way 2026-12-16: A.8 check 1 PASSED (below), checks 3–4 running, check 2 rides with Step 3 |
+
+## A.8 live checks against a real DOSBox peer (2026-12-16)
+
+Peer: DOSBox 0.74 (the eXoDOS build) on the host PC — a server
+instance running `IPXNET STARTSERVER 213` and a client instance
+connected to it, both with `ipx=true`. The Python relay is stopped;
+DOSBox owns UDP 213.
+
+- **Check 1 — registration: PASSED.** FNIPX (fixed build,
+  `85d954b6…`) registered from the DynaBook (Option 6, FNSTACK
+  resident, `fnipx.com 192.168.2.148`). The server's `IPXNET STATUS`
+  (photo from the owner) reads: Server ACTIVE; Client CONNECTED
+  (server at 127.0.0.1 port 213); active connections
+  `127.0.0.1 from port 55675`, `127.0.0.1 from port 55676`
+  (the server's self-connection and the client instance), and
+  `192.168.2.60 from port 8025` — the DynaBook, tracked by its
+  observed endpoint exactly as A.3/A.4 describe. This STATUS
+  listing is also check 4's "before" evidence: the DynaBook holds
+  exactly one connection entry.
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
 
