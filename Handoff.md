@@ -7,9 +7,16 @@ before starting it; leave the result here when you stop.
 
 - Spec locked: FNIPX v0.1 (SPEC.md). Packaging ruled: separate TSR, own
   repo. Acceptance titles ruled: DOOM + Transport Tycoon Deluxe.
-- No code yet. Shim implementation (PLAN Step 2+) blocked on FNSTACK
-  Phase 0 (the stack spike in `kevsthabest/fnstack`) and its API
-  contract note.
+- Shim implementation (PLAN Step 2) **unblocked and claimed
+  2026-12-16** (Decision: build against the FNSTACK API contract as-is,
+  in draft PR #1 of `kevsthabest/fnstack`, `docs/api-contract.md` on
+  `agent/codex/phase0`). The contract could still shift before that PR
+  merges; FNIPX codes to the draft knowingly. Three silences in the
+  contract are carried as Step 2 risks, not blockers: local-port rule
+  (the "port 8024 is reserved" line vs. FNIPX choosing its own stable
+  port), how the fixed FNSTACK peer is configured to be the IPXNET
+  server, and the prototype's two-entry UDP receive FIFO under burst
+  traffic.
 - **PLAN Step 1 (DOSBox interop audit) — source half DONE 2026-12-16,
   live half pending.** Verified framing is written into SPEC.md as
   Appendix A. Sources read firsthand: DOSBox Staging git
@@ -48,7 +55,7 @@ before starting it; leave the result here when you stop.
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
-| — | — | Steps 2+ (blocked on FNSTACK Phase 0) | — | open |
+| 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | claimed — stacked on the Step 1 branch so Appendix A is in-tree |
 
 ## Open items
 
@@ -60,5 +67,7 @@ before starting it; leave the result here when you stop.
   when a DOSBox `IPXNET STARTSERVER` peer exists on LAZYDOG.
 - FNSTACK input from this audit: FNIPX needs a **stable UDP source
   port** for a whole session (its server-observed endpoint *is* its IPX
-  node address, SPEC Appendix A.3) — for the FNSTACK API contract note,
-  via that project's handoff, when it is written.
+  node address, SPEC Appendix A.3). The API contract note is now up
+  (draft PR #1); it does not state the local-port rule explicitly —
+  carried as a Step 2 risk above rather than re-asked, per the
+  Decision to build against the contract as-is.
