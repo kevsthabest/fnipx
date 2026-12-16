@@ -167,6 +167,24 @@ DOSBox owns UDP 213.
   observed endpoint exactly as A.3/A.4 describe. This STATUS
   listing is also check 4's "before" evidence: the DynaBook holds
   exactly one connection entry.
+- **Check 4 — re-registration: CONFIRMED (the hazard is real).**
+  After a DynaBook reboot and a fresh `fnipx.com 192.168.2.148`
+  from the same endpoint, the server's `IPXNET STATUS` listed
+  `192.168.2.60 from port 8025` **twice** (photo from the owner):
+  the live server allocated a second slot rather than matching the
+  existing one, and the stale slot persists until the server stops
+  (A.5, now live-confirmed in SPEC). FNIPX's register-exactly-once
+  rule is load-bearing; repeated installs against one long-lived
+  server consume its 16 slots permanently.
+- **Check 3 — ping: open, with the run condition identified.** The
+  ping visible in the same photo (from the server window) shows a
+  reply from 127.0.0.1 only. FNIPX sends its ping reply from
+  foreground IPX dispatch (the reply is queued by the receive
+  callback; `service_ping` runs on the next dispatch), so a
+  DynaBook idling at a bare DOS prompt does not answer until a
+  program makes IPX calls. Fair run: FNTEST on the DynaBook (its
+  wait loop calls IPX relinquish every pass, which services the
+  reply), then `IPXNET PING` from either DOSBox window.
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
 

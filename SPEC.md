@@ -217,6 +217,11 @@ address changes with it and the server's registered endpoint goes stale
   stored port, not the host. Operational rule for FNIPX: **register
   exactly once per session**; treat a lost ack as a failed session, not
   as a cue to retry blindly.
+- **Live confirmation (A.8 check 4, 2026-12-16, DOSBox 0.74):**
+  re-registering from the same endpoint (192.168.2.60:8025) after a
+  reboot consumed a second slot — `IPXNET STATUS` listed the
+  endpoint twice. The hazard is real on the live build, exactly as
+  the source reading predicted.
 
 ### A.6 Ping (IPXNET PING)
 
