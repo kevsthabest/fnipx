@@ -149,7 +149,7 @@ Three findings from the run, each fixed and regression-tested:
 |---|---|---|---|---|
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A), live check pending the LAZYDOG DOSBox peer |
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
-| 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest still owed |
+| 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
 
 ## Hardware findings fix (2026-12-16)
 
@@ -179,6 +179,17 @@ bench (recorded on `agent/fnstack/hardware-findings`):
   is byte-identical to the binary shipped with the patch; the full
   suite is 19 green (4 new regression tests for the two findings);
   as a canary, all 4 new tests fail against the pre-patch binary.
+- **Hardware retest PASSED (2026-12-16 evening).** The fixed binary
+  was staged to `C:\FNTEST\FNIPX.COM` via AGENTD (remote SHA-256
+  verified identical) and run on the DynaBook (Option 6, FNSTACK
+  resident) against the Appendix A relay on the host PC. The
+  console printed the registration success line, and the relay log
+  independently shows `registered ('192.168.2.60', 8025) in slot 1`
+  — the exchange that failed across three boots with the previous
+  binary completed on the real Wi-Fi link. Finding 2 is closed by
+  this run; Finding 1's cleanup is covered by the regression tests
+  and code review (no failed-then-retried install occurred in this
+  boot to exercise it on hardware).
 
 ## Open items
 
