@@ -190,6 +190,14 @@ bench (recorded on `agent/fnstack/hardware-findings`):
   this run; Finding 1's cleanup is covered by the regression tests
   and code review (no failed-then-retried install occurred in this
   boot to exercise it on hardware).
+- **Combined S6CHECK /M reading (same retest boot):** largest free
+  block **602 KiB** with FNSTACK + FNIPX resident, against the
+  611 KiB baseline and 588 KiB FNSTACK-only reading from the
+  FNSTACK seat's measurement boot (its Handoff 0.3t). The combined
+  stack leaves 602 KiB of conventional memory free — memory is not
+  a constraint on the combined TSR set. (Per-stage deltas for the
+  retest boot itself were not captured; the three numbers are the
+  SPEC §6 memory evidence as recorded.)
 
 ## Open items
 
