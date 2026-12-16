@@ -147,7 +147,7 @@ Three findings from the run, each fixed and regression-tested:
 
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
-| 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A); live checks under way 2026-12-16: A.8 check 1 PASSED (below), checks 3–4 running, check 2 rides with Step 3 |
+| 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A); A.8 live checks 1, 3, 4 PASSED/CONFIRMED 2026-12-16 against DOSBox 0.74 (below); check 2 rides with Step 3 |
 
 ## A.8 live checks against a real DOSBox peer (2026-12-16)
 
@@ -185,6 +185,19 @@ DOSBox owns UDP 213.
   program makes IPX calls. Fair run: FNTEST on the DynaBook (its
   wait loop calls IPX relinquish every pass, which services the
   reply), then `IPXNET PING` from either DOSBox window.
+- **Check 3 — ping: PASSED.** With FNTEST running on the DynaBook
+  (staged via AGENTD for this run; its relinquish loop pumps
+  FNIPX's foreground dispatch), `IPXNET PING` from the DOSBox
+  server window was answered by the DynaBook (photo from the
+  owner): `Response from 192.168.2.60, port 8025 time=27ms` and a
+  second at `time=81ms`, alongside the local 127.0.0.1 response.
+  The double response corroborates check 4: the server holds two
+  registrations for the endpoint, so the broadcast ping is
+  delivered twice and FNIPX answers each copy.
+- Remaining: check 2 (broadcast discovery between two DOSBox
+  clients, FNIPX observing) rides with the Step 3 DOOM session,
+  whose IPXSETUP game search is the real broadcast traffic on
+  socket 0x869B.
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
 
