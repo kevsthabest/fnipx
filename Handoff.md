@@ -433,6 +433,8 @@ with interrupts dead. Two new tests, both canary-verified
 failing on the A/B build; suite 35 green. FNIPX.COM 6,189
 bytes, SHA-256
 `fbce8f2629fa93093f241e7a76a26452191a00fc5effea558cb29a02ea659906`.
+Staged to C:\FNTEST\FNIPX.COM via AGENTD the same night,
+hash-verified MATCH.
 
 The freeze itself is **not** indicted to FNIPX by this: the
 race corrupts packets (stalls, desync), it does not wedge the
