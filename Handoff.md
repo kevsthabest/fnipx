@@ -655,6 +655,29 @@ proves the timer path alive, not merely "interrupts on".
 Neon's fnstack line numbers drift ~180 lines from this
 checkout; every substance claim checked matched.
 
+**Test A-fixed built and staged (2026-12-17 01:32, owner's
+go): FNIPXNP.COM** — the source assembled with
+`-DDIAG_NOCB -DDIAG_PUMP`. The pump is one bare
+`INT 2Fh AX=D7F2h` at the head of service_rx's drain, after
+the busy count is acquired; the default build is
+byte-unchanged (`b00afddf…`), FNIPXNC rebuilt byte-identical
+(`078dd1a0…`), and the suite stays 39 green (the diagnostic
+paths are assemble-time only and carry no harness coverage —
+the shipped build remains the tested artifact). FNIPXNP.COM
+6,259 bytes, SHA-256
+`b0866471d536338f05d54f625693349b3d08f4dd2659deb6e672bccdd3e24023`,
+staged at C:\FNTEST\FNIPXNP.COM via AGENTD, hash-verified
+MATCH. A session uses it by loading
+`fnipxnp 192.168.2.148` instead of `fnipx …`, same
+IPXSETUP flow, and the run should be given **15+ minutes**
+of netplay (past every previous time-to-death, covering
+30+ ARP cycles). Readings: survives → the INT 1Ch deferred
+path (tick/switch/STI/poll/notify/callback) is convicted
+and the foreground-TX alternative is falsified; dies with
+the same signature → that whole path is exonerated and the
+foreground TX / ARP / INT 28h / stack-depth alternatives
+take over (Tests C and B queue behind it).
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
