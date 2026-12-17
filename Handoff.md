@@ -575,6 +575,86 @@ environment. A second queued control: single-player DOOM on
 the same boot with FNSTACK+FNIPX resident but no session —
 if that dies too, packet logic is exonerated wholesale.
 
+## Outside diagnosis #2 (2026-12-17) — and a flaw in FNIPXNC
+
+Neon's blind diagnosis (owner-commissioned; full text in the
+FNIPX chat) names a primary root cause: **DOS/4GW real-mode
+reflection / stack-nesting corruption**, triggered by
+FNSTACK's INT 1Ch deferred service running poll + the
+consumer callback with interrupts re-enabled, nested inside
+DOS/4GW-reflected foreground IPX calls, until a multi-level
+coincidence corrupts the extender's mode-switch stack and
+DOOM's foreground thread dies (peer stalls; DMX's
+protected-mode timer handler keeps the music playing;
+DOOM's unchained keyboard hook keeps CAD dead regardless of
+IF). Ranked alternatives: (1) foreground TX / ATHPKT +
+540-tick ARP re-resolution under DOS/4GW, (2) real-mode
+stack depth on the foreground path alone, (3) non-network
+Option 6 instability. Luna verified the diagnosis's
+code-level premises firsthand in the fnstack phase0 tree
+(view-only) and in fnipx.asm:
+
+- wait.S tick: chains immediately when `busy != 0` **or
+  `callback == 0`** — with no callback registered, INT 1Ch
+  never polls.
+- entry.S `service:`/`switch:`: every private-service entry
+  (tick F3, idle/wait pumps and direct calls F2) switches to
+  FNSTACK's private stack and executes **STI** for the whole
+  service — poll, notify, and the consumer's far callback
+  all run with IF=1 inside the timer hook.
+- udp.S dequeue (AL=13h): reads only the promoted queue; a
+  timeout-0 receive **never polls**. entry.S transmit path
+  carries the comment "A transmit call never retires an
+  unrelated RX frame." Promotion (rx ring → queue) happens
+  only inside poll, reached from the tick, from INT 28h
+  idle, or from wait_check's would-block loop on timed calls.
+- notify far-calls the consumer callback when the queue is
+  non-empty; FNIPX's callback issues a nested INT 2Fh
+  receive and runs deliver_packet from that context.
+
+**Consequence — FNIPXNC as staged cannot sustain gameplay,
+do not run it as a netplay test.** With callback == 0 the
+tick never polls, FNIPX's resident receives are all
+timeout-0 (which never poll), DOOM issues no DOS-idle calls
+in play, and sends succeed first-try (no timed-wait pump) —
+incoming packets would sit un-promoted in FNSTACK's receive
+ring while the game starves. It would register and possibly
+survive the node search (DOS-idle pumps), then stall in-game
+for a boring reason that discriminates nothing. Neon's
+diagnosis caught this before it cost a boot; the seat's
+"synchronous mode" assumption was wrong about how FNSTACK
+promotes received frames.
+
+**Sharper plan (Neon's, endorsed by the seat):**
+- **Test A-fixed**: the no-callback build PLUS a foreground
+  INT 2Fh AX=D7F2h poll pump inside service_rx (after the
+  busy count is acquired, so a notify-triggered callback in
+  the normal build would still defer), before the timeout-0
+  drain. D7F2 is FNSTACK's own private service entry — the
+  same pump its wait/idle paths use; consumer use of it is
+  a contract question for the FNSTACK seat if this shape
+  ever ships, legitimate for a diagnostic. Survives 15+ min
+  → the INT 1Ch deferred path is convicted and the TX
+  alternative falsified; dies the same way → INT 1Ch and
+  the callback are exonerated, foreground TX/ARP/stack
+  alternatives promoted.
+- **Test A2** (only if A-fixed survives): a RETF-only
+  callback — splits FNSTACK's tick/switch/STI/poll from
+  FNIPX's callback body.
+- **Test C** (only if A-fixed dies): drop INT 28h from
+  udp_send_tx in favour of the D7F2 pump.
+- **Test B** (single-player control) stands as written,
+  with the caveat that the armed INT 1Ch hook still polls
+  18.2×/s in single-player, and a 10–15 min run is needed
+  to outlast the netplay time-to-death.
+
+Also corrected by the diagnosis, and the seat accepts both:
+CAD-dead never implied IF=0 (DOOM's keyboard hook does not
+chain, so CAD is dead in any DOOM wedge), and the music
+proves the timer path alive, not merely "interrupts on".
+Neon's fnstack line numbers drift ~180 lines from this
+checkout; every substance claim checked matched.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
