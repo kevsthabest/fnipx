@@ -461,6 +461,54 @@ lockstep play. Next diagnostic step is an outside review:
 the owner is handing the repos and this issue description to
 Neon (2026-12-17).
 
+## Outside audit — five interrupt-context fixes (2026-12-17)
+
+Neon audited fnipx and fnstack line-by-line and returned a
+patch; Luna re-verified every finding firsthand against the
+source before the owner approved applying it. All five were
+real:
+
+1. **Send-path deliveries were unshielded** (the primary
+   freeze suspect): do_send_packet's loopback and broadcast
+   self-deliveries ran deliver_packet with the busy count at
+   0 and interrupts on, so a timer callback could enter
+   deliver_packet concurrently — shared delivery scratch and
+   listen table, with a double removal able to underflow
+   listen_count to 0xFFFF and send the next ESR call through
+   garbage with interrupts off. Both calls now hold the count.
+2. **The busy check-then-increment was not atomic** in
+   service_rx or the callback (one-instruction preemption
+   window at game call rates). Both now acquire under
+   pushf/cli … popf.
+3. **No CLD anywhere, and the callback did not preserve
+   FLAGS** across its RETF (an FNSTACK contract term).
+   Dispatch and the callback now pushf/cld … popf. (One
+   correction to the audit's prose: call_esr already
+   preserved flags around the ESR call itself; the exposure
+   was at the dispatch/callback level, which is what the
+   patch fixes.)
+4. **IF=0 sends still passed RQ_TIMEOUT=18**, so FNSTACK's
+   timed wait ran inside ESR context despite the iteration
+   cap. Timeout is now 0 on that path and the DOS-idle call
+   is skipped.
+5. **Foreground services ran on every dispatch**, including
+   ESR-reentrant (IF=0) and busy-held entries — the ping
+   service could send on the shared request block mid-send,
+   and AES could call ESRs recursively. All three services
+   are now gated on IF=1 and count == 0.
+
+The audit also cleared FNSTACK's own stack/busy machinery
+(Neon's finding, recorded as such). Patch verified: applies
+cleanly, Luna's rebuild is byte-identical to the audited
+archive's binary, and the suite is 39 green (35 + 4 new
+regression tests: DF=1 entry, callback FLAGS/DF, IF=0
+timeout 0, busy held during broadcast self-delivery).
+FNIPX.COM 6,252 bytes, SHA-256
+`b00afddfeae1858138429482706a6b70501a314dbed0c6acd93922cec7213a92`.
+If a freeze still reproduces on this build, the audit's
+proposed next isolation is to disable FNSTACK's INT 1Ch hook
+temporarily and run on the foreground drain alone.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for

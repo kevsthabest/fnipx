@@ -241,16 +241,24 @@ ipx_dispatch:
         push bp
         mov bp, sp
         push word [dispatch_bp]
+        pushf                     ; preserve caller FLAGS (incl. DF/IF)
+        cld                       ; all rep movs/stos below assume DF=0
         mov [dispatch_bp], bp
-        ; Any foreground IPX call is first a service point for
-        ; the receive queue, a queued ping reply, and AES events
-        ; whose delay has elapsed — games poll and relinquish
-        ; constantly, so foreground service is what gives those
-        ; paths the game's own call rate instead of the BIOS
-        ; tick's.
+        ; Foreground service runs only when interrupts are enabled and
+        ; no FNSTACK/delivery section is active — an ESR re-entering IPX
+        ; runs with IF=0 and must never trigger sends or recursive AES.
+        push ax
+        pushf
+        pop ax
+        test ah, 2                ; IF set?
+        pop ax
+        jz .skip_fg_service
+        cmp byte [fnstack_busy], 0
+        jne .skip_fg_service
         call service_rx
         call service_ping
         call service_aes
+.skip_fg_service:
         cmp bx, 0x0000
         je fn_open_socket
         cmp bx, 0x0001
@@ -336,6 +344,7 @@ fn_get_max_packet_size:
         call ret_set_cx
         jmp dispatch_out
 dispatch_out:
+        popf
         pop word [dispatch_bp]
         pop bp
         ret
@@ -764,8 +773,10 @@ service_rx:
         push di
         push es
         push ds
+        pushf
+        cli                       ; atomic check-and-acquire against INT 1Ch
         cmp byte [fnstack_busy], 0
-        jne .done
+        jne .busy_unlock
         inc byte [fnstack_busy]   ; hold the receive buffer for the
                                   ; whole drain, delivery included:
                                   ; the flag used to drop when the
@@ -776,6 +787,7 @@ service_rx:
                                   ; in progress copied out the wrong
                                   ; packet (found after DOOM froze
                                   ; in-game on hardware, 2026-12-16)
+        popf
         mov cx, 4                 ; bounded work per call; the
                                   ; counter rides the stack because
                                   ; udp_recv_rx loads CX with the
@@ -795,6 +807,9 @@ service_rx:
         jnz .loop
 .release:
         dec byte [fnstack_busy]
+        jmp .done
+.busy_unlock:
+        popf
 .done:
         pop ds
         pop es
@@ -931,9 +946,11 @@ do_send_packet:
         mov ax, [local_node+4]
         cmp [tx_buffer+HDR_DEST_NODE+4], ax
         jne .not_loopback
+        inc byte [fnstack_busy]   ; shield listen_table/deliv_* from INT 1Ch
         mov si, tx_buffer
         mov bx, [work_len]
         call deliver_packet       ; local delivery only (A.7)
+        dec byte [fnstack_busy]
         jmp .complete
 .not_loopback:
         mov bx, [work_len]
@@ -951,9 +968,11 @@ do_send_packet:
         jne .complete
         inc di
         loop .chk_bcast
+        inc byte [fnstack_busy]   ; shield listen_table/deliv_* from INT 1Ch
         mov si, tx_buffer
         mov bx, [work_len]
         call deliver_packet
+        dec byte [fnstack_busy]
         jmp .complete
 .send_failed:
         mov al, 0FEh              ; undeliverable
@@ -1297,21 +1316,18 @@ udp_send_tx:
         push di
         call read_bios_tick       ; AX = start tick (0040:006C)
         mov dx, ax
+        mov word [request_block+RQ_TIMEOUT], 18  ; ~1 s slice per FNSTACK wait
         mov di, 200               ; safety iteration cap if BIOS ticks stop
         pushf
         pop ax
         test ah, 2                ; IF: with interrupts off the tick
-                                  ; cannot advance and ARP cannot be
-                                  ; serviced, so a timed retry can
-                                  ; only burn its whole budget for
-                                  ; nothing — an ESR calling send is
-                                  ; exactly that context (ESRs run
-                                  ; with interrupts off), so there
-                                  ; the first attempt is the budget
+                                  ; cannot advance and FNSTACK wait.S
+                                  ; would STI inside a CLI ESR — use
+                                  ; timeout=0 and fail fast without INT 28h.
         jnz .retry
+        mov word [request_block+RQ_TIMEOUT], 0
         mov di, 1
 .retry:
-        mov word [request_block+RQ_TIMEOUT], 18  ; ~1 s slice per FNSTACK wait
         mov si, request_block
         mov bx, [fn_token]
         mov cx, [udp_handle]
@@ -1322,6 +1338,8 @@ udp_send_tx:
         cmp ax, FN_ERR_TIMEOUT
         jne .done
 .wait_more:
+        cmp word [request_block+RQ_TIMEOUT], 0
+        je .done                  ; IF=0 path: fail fast, never call INT 28h
         int 28h                   ; DOS idle: service ARP/RX if needed
         push ax
         call read_bios_tick
@@ -1385,6 +1403,8 @@ udp_recv_rx:
 ; flags are restored before RETF.
 ; ---------------------------------------------------------------------------
 fnstack_callback:
+        pushf                     ; FNSTACK contract: preserve FLAGS across RETF
+        cld                       ; ensure forward string ops in callback
         push ax
         push bx
         push cx
@@ -1396,14 +1416,15 @@ fnstack_callback:
         push es
         push cs
         pop ds                    ; DS = ours for the receive + dispatch
+        pushf
+        cli                       ; atomic check-and-acquire against foreground
         cmp byte [fnstack_busy], 0
-        jne .out                  ; a foreground call owns the
-                                  ; request block; FNSTACK will
-                                  ; notify again on its next pass
+        jne .busy_out
         inc byte [fnstack_busy]   ; hold the buffer through the
                                   ; delivery too, so a foreground
                                   ; drain defers until we finish
                                   ; (the mirror of service_rx)
+        popf
         xor ax, ax                ; timeout 0 — callbacks never wait
         call udp_recv_rx
         cmp ax, 0
@@ -1412,6 +1433,9 @@ fnstack_callback:
         call deliver_packet       ; BX = length from udp_recv_rx
 .release:
         dec byte [fnstack_busy]
+        jmp .out
+.busy_out:
+        popf
 .out:
         pop es
         pop ds
@@ -1422,6 +1446,7 @@ fnstack_callback:
         pop cx
         pop bx
         pop ax
+        popf
         retf
 
 ; ---------------------------------------------------------------------------

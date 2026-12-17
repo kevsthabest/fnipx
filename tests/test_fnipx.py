@@ -1157,3 +1157,96 @@ def test_ack_wait_survives_early_fnstack_attempt_timeout():
     h.run_install()
     assert h.mock.resident_paragraphs is not None
     assert h.mock.exit_code is None
+
+
+# ---------------------------------------------------------------------------
+# Hard-freeze concurrency & interrupt-context regression tests (2026-12-17)
+# ---------------------------------------------------------------------------
+
+def _call_with_flags(h, seg, off, regs, eflags):
+    uc = h.uc
+    sp = 0x8000
+    uc.mem_write(lin(GAME_SEG, sp), struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+    uc.reg_write(UC_X86_REG_SS, GAME_SEG)
+    uc.reg_write(UC_X86_REG_SP, sp)
+    for reg, value in regs.items():
+        uc.reg_write(reg, value)
+    uc.reg_write(UC_X86_REG_EFLAGS, eflags)
+    uc.reg_write(UC_X86_REG_CS, seg)
+    uc.emu_start(lin(seg, off), lin(SENTINEL_SEG, SENTINEL_OFF))
+
+
+def test_ipx_entry_survives_df_set_and_preserves_flags(installed):
+    """Entering IPX with DF=1 must not copy backwards and must preserve DF."""
+    h = installed
+    entry = far_entry(h)
+    _call_with_flags(h, entry[0], entry[1], {
+        UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0009, UC_X86_REG_CX: 0,
+        UC_X86_REG_DX: 0, UC_X86_REG_SI: 0x0500, UC_X86_REG_DI: 0,
+        UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG,
+    }, 0x0602)   # IF=1, DF=1
+    assert bytes(h.read_game(0x0500, 10)) == b"\0\0\0\0" + OUR_NODE
+    assert (h.uc.reg_read(UC_X86_REG_EFLAGS) & 0x0400) != 0, "DF was not preserved"
+
+
+def test_callback_preserves_flags_and_handles_df_set(installed):
+    """FNSTACK contract: callback must preserve FLAGS and survive DF=1."""
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
+    pkt = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                     b"\0" * 4, PEER_NODE, GAME_SOCKET, b"DFCHECK!")
+    h.mock.inbound.append(pkt)
+    cb_seg, cb_off = h.mock.callback
+    _call_with_flags(h, cb_seg, cb_off, {
+        UC_X86_REG_BX: h.mock.token,
+        UC_X86_REG_CX: h.mock.handle,
+        UC_X86_REG_DS: STACK_SEG,
+        UC_X86_REG_ES: STACK_SEG,
+    }, 0x0602)   # IF=1, DF=1
+    assert bytes(h.read_game(0x3000, len(pkt))) == pkt
+    assert (h.uc.reg_read(UC_X86_REG_EFLAGS) & 0x0400) != 0, "callback clobbered DF"
+
+
+def test_send_with_if_clear_passes_zero_timeout(installed):
+    """Sending with IF=0 (ESR context) must pass RQ_TIMEOUT=0 so FNSTACK wait.S never runs."""
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    pkt = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                     b"\0" * 4, OUR_NODE, GAME_SOCKET, b"CLI_SEND")
+    h.write_game(0x2000, pkt)
+    ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x2000, len(pkt))])
+    h.mock.send_timeouts_seen.clear()
+    h.mock.send_wouldblock_count = 1
+    _call_with_flags(h, entry[0], entry[1], {
+        UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0003, UC_X86_REG_CX: 0,
+        UC_X86_REG_DX: 0, UC_X86_REG_SI: ecb, UC_X86_REG_DI: 0,
+        UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG,
+    }, 0x0002)   # IF=0
+    assert h.mock.send_timeouts_seen == [0], f"expected [0], got {h.mock.send_timeouts_seen}"
+
+
+def test_broadcast_self_delivery_holds_fnstack_busy(installed):
+    """Broadcast self-delivery must hold fnstack_busy so INT 1Ch callback defers."""
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    listen_ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
+    bcast_pkt = ipx_header(b"\0" * 4, b"\xff" * 6, GAME_SOCKET,
+                           b"\0" * 4, OUR_NODE, GAME_SOCKET, b"BCAST!")
+    h.write_game(0x2000, bcast_pkt)
+    send_ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x2000, len(bcast_pkt))])
+    h.write_game(send_ecb + 28, b"\xff" * 6)   # ECB_IMMED = broadcast
+    h.stop_at = lin(TSR_SEG, _label_offset("deliver_packet"))
+    _call_with_flags(h, entry[0], entry[1], {
+        UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0003, UC_X86_REG_CX: 0,
+        UC_X86_REG_DX: 0, UC_X86_REG_SI: send_ecb, UC_X86_REG_DI: 0,
+        UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG,
+    }, 0x0202)
+    assert h.stopped, "broadcast self-delivery never reached deliver_packet"
+    busy_val = h.uc.mem_read(lin(TSR_SEG, _label_offset("fnstack_busy")), 1)[0]
+    assert busy_val > 0, "fnstack_busy was 0 during broadcast self-delivery!"
