@@ -256,6 +256,36 @@ DOSBox owns UDP 213.
   ends confirmed searching simultaneously before the receive
   path is indicted.
 
+## Second lock — shared send/delivery state (2026-12-16)
+
+Retest with both ends searching: IPXSETUP reached "Looking for
+2 players" and hard-locked again, but Ctrl-Alt-Del still worked
+— a spin with interrupts live, not the frame bug. Root cause,
+isolated in the harness without any re-entrancy: **deliver_packet
+and do_send_packet shared the work_ecb_*/work_len scratch.** A
+broadcast send with a listener posted (DOOM's exact posture: 9
+listeners + broadcast look packets) self-delivers through
+deliver_packet, which overwrote the send's ECB pointer — so the
+completion landed on the listen ECB and the send ECB's InUse
+never cleared. IPXSETUP's SendPacket spins on that byte with no
+keyboard check inside: the lock. The same clobber was available
+to the FNSTACK callback landing mid-send. This also reframes
+the 21:21 run: its "Searching..." was very likely this same
+spin behind the painted dialog from the first broadcast send —
+the SendPacket AL bug was real but the search was never healthy.
+Fix: delivery has private scratch (deliv_ecb_*, deliv_pkt,
+deliv_len, deliv_src_off); the send path's state is its own.
+Regressions: test_broadcast_self_delivery now asserts the SEND
+ECB completes too (it previously checked only the listener —
+the seam the bug lived in), and a new interleave test stops a
+send at the FNSTACK transmit call, delivers an inbound packet
+through the callback, resumes, and requires both ECBs correct.
+Both fail on the pre-fix binary (InUse stuck at FFh), pass now.
+FNIPX.COM 5,559 bytes, SHA-256
+`66d4f1aa0381dc595d42218ba3b322de457ebecb4ce5b83da6b69641d6ca0b04`;
+suite 22 green. Staging waits on AGENTD (down during the test
+boot).
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for

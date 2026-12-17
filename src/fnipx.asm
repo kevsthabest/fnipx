@@ -139,9 +139,20 @@ request_block   times 24 db 0
 ; Scratch for the ECB currently being sent / delivered.
 work_ecb_seg    dw 0
 work_ecb_off    dw 0
-work_pkt        dw 0            ; packet pointer (our segment)
 work_len        dw 0            ; packet length
-work_src_off    dw 0            ; running source offset in fragment copies
+
+; Delivery has its OWN scratch, never the send path's: delivery
+; runs from the FNSTACK callback (which can land mid-send) and
+; from inside the send path itself (broadcast self-delivery), and
+; sharing the send ECB pointer once made a broadcast send
+; complete the listen ECB instead of its own — the send ECB's
+; InUse never cleared and the game spun on it forever with
+; interrupts live (DynaBook lock, 2026-12-16).
+deliv_ecb_seg   dw 0
+deliv_ecb_off   dw 0
+deliv_pkt       dw 0            ; packet pointer (our segment)
+deliv_len       dw 0            ; packet length
+deliv_src_off   dw 0            ; running source offset in fragment copies
 
 ; ---------------------------------------------------------------------------
 ; IPX entry points
@@ -731,8 +742,8 @@ gather_fragments:
 ; broadcasts are intercepted and queued for a foreground reply.
 ; ---------------------------------------------------------------------------
 deliver_packet:
-        mov [work_pkt], si
-        mov [work_len], bx
+        mov [deliv_pkt], si
+        mov [deliv_len], bx
         ; --- Registration ack? ---
         cmp byte [registered], 0
         jne .not_ack
@@ -789,24 +800,24 @@ deliver_packet:
         ret                       ; no listener: packet loss, as DOSBox
 .found:
         mov ax, [listen_table+di]
-        mov [work_ecb_off], ax
+        mov [deliv_ecb_off], ax
         mov ax, [listen_table+di+2]
-        mov [work_ecb_seg], ax
+        mov [deliv_ecb_seg], ax
         ; Remove the entry before completing the ECB, so a game that
         ; reposts it from its ESR sees a clean table.
         call remove_listen_entry  ; BX = index
         ; Immediate address = the packet's source node.
-        mov es, [work_ecb_seg]
-        mov di, [work_ecb_off]
+        mov es, [deliv_ecb_seg]
+        mov di, [deliv_ecb_off]
         add di, ECB_IMMED
-        mov si, [work_pkt]
+        mov si, [deliv_pkt]
         add si, HDR_SRC_NODE
         mov cx, 3
         rep movsw                 ; DS = ours, ES = game's segment
         ; Copy the packet across the ECB's fragments.
-        mov word [work_src_off], 0
-        mov es, [work_ecb_seg]
-        mov si, [work_ecb_off]
+        mov word [deliv_src_off], 0
+        mov es, [deliv_ecb_seg]
+        mov si, [deliv_ecb_off]
         mov cx, [es:si+ECB_FRAGCOUNT]
         lea bx, [si+ECB_FRAGS]
 .frag:
@@ -814,8 +825,8 @@ deliver_packet:
         je .copied
         push cx
         push bx
-        mov dx, [work_len]
-        sub dx, [work_src_off]
+        mov dx, [deliv_len]
+        sub dx, [deliv_src_off]
         cmp dx, 0
         je .frag_done             ; packet exhausted
         mov ax, [es:bx+FRAG_SIZE]
@@ -825,9 +836,9 @@ deliver_packet:
 .fits:                            ; AX = bytes to copy this fragment
         push ax
         mov di, [es:bx+FRAG_PTR]
-        mov si, [work_pkt]
-        add si, [work_src_off]
-        add [work_src_off], ax
+        mov si, [deliv_pkt]
+        add si, [deliv_src_off]
+        add [deliv_src_off], ax
         mov cx, ax
         push ds
         push es
@@ -845,8 +856,8 @@ deliver_packet:
         dec cx
         jmp .frag
 .copied:
-        mov es, [work_ecb_seg]
-        mov si, [work_ecb_off]
+        mov es, [deliv_ecb_seg]
+        mov si, [deliv_ecb_off]
         mov byte [es:si+ECB_COMPLETION], 0
         mov byte [es:si+ECB_INUSE], 0
         call call_esr

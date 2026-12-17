@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 unicorn = pytest.importorskip("unicorn")
-from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_CODE
 from unicorn.x86_const import (
     UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
     UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
@@ -230,6 +230,13 @@ class Harness:
         self.uc.mem_map(0, 2 * 1024 * 1024)
         self.mock = MockDos(self.uc)
         self.uc.hook_add(UC_HOOK_INTR, self.mock.on_intr)
+        # Mid-flight stop for interleave tests. The hook must be
+        # registered before the first emu_start: a code hook added
+        # later never sees already-translated blocks in this
+        # Unicorn build, which silently disables the stop.
+        self.stop_at = None
+        self.stopped = []
+        self.uc.hook_add(UC_HOOK_CODE, self._code_hook)
         com = COM.read_bytes()
         self.uc.mem_write(lin(TSR_SEG, 0x100), com)
         # PSP command tail: " 192.168.2.10"
@@ -237,6 +244,11 @@ class Harness:
         self.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail) - 1]) + tail)
         self._set_seg_regs(TSR_SEG)
         self.uc.reg_write(UC_X86_REG_SP, 0xFFFE)
+
+    def _code_hook(self, uc, address, size, _):
+        if self.stop_at is not None and address == self.stop_at:
+            self.stopped.append(address)
+            uc.emu_stop()
 
     def _set_seg_regs(self, seg):
         for reg in (UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS):
@@ -422,6 +434,98 @@ def test_send_returns_zero_al_like_ipxsetup_expects(installed):
     assert done[8] == 0 and done[9] == 0
 
 
+def _label_offset(name):
+    """Segment-relative runtime offset of an asm label in the
+    built FNIPX.COM, taken from a NASM listing (listing address +
+    the 100h .COM origin)."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    nasm = shutil.which("nasm")
+    assert nasm, "nasm is required to locate labels"
+    with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
+        lst = tf.name
+    subprocess.run([nasm, "-f", "bin", "-o", "/dev/null", "-l", lst,
+                    str(ROOT / "src" / "fnipx.asm")], check=True)
+    lines = Path(lst).read_text(errors="replace").splitlines()
+    for i, line in enumerate(lines):
+        if line.rstrip().endswith(name + ":"):
+            for nxt in lines[i + 1:]:
+                m = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", nxt)
+                if m:
+                    return int(m.group(1), 16) + 0x100
+    raise AssertionError(f"label {name} not in listing")
+
+
+def test_inbound_delivery_during_send_cannot_steal_the_send_ecb(installed):
+    # Hardware lock, 2026-12-16: with both ends searching, a peer
+    # look packet delivered by the FNSTACK callback while a
+    # foreground send was in flight overwrote the send path's
+    # work_ecb_* state (deliver_packet shared it), so the send ECB
+    # was never completed and IPXSETUP spun on its InUse byte
+    # forever — interrupts live, ESC never polled inside that
+    # spin, Ctrl-Alt-Del still working. Reproduced here by
+    # stopping a send at the FNSTACK transmit call, delivering an
+    # inbound packet through the callback, then resuming.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    listen_ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
+    inbound = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                         b"\0" * 4, PEER_NODE, GAME_SOCKET, b"LOOK?")
+    h.mock.inbound.append(inbound)
+    header = ipx_header(b"\0" * 4, b"\xff" * 6, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"")
+    h.write_game(0x2000, header)
+    h.write_game(0x2200, b"LOOK")
+    send_ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE,
+                          [(0x2000, len(header)), (0x2200, 4)])
+    ecb_bytes = bytearray(h.read_game(send_ecb, 48))
+    ecb_bytes[28:34] = b"\xff" * 6
+    h.write_game(send_ecb, bytes(ecb_bytes))
+
+    h.stop_at = lin(TSR_SEG, _label_offset("udp_send_tx"))
+    sp = 0x8000
+    h.uc.mem_write(lin(GAME_SEG, sp),
+                   struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+    h.uc.reg_write(UC_X86_REG_SS, GAME_SEG)
+    h.uc.reg_write(UC_X86_REG_SP, sp)
+    for reg, value in {UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0003,
+                       UC_X86_REG_CX: 0, UC_X86_REG_DX: 0,
+                       UC_X86_REG_SI: send_ecb, UC_X86_REG_DI: 0,
+                       UC_X86_REG_DS: GAME_SEG,
+                       UC_X86_REG_ES: GAME_SEG}.items():
+        h.uc.reg_write(reg, value)
+    h.uc.reg_write(UC_X86_REG_CS, entry[0])
+    h.uc.emu_start(lin(entry[0], entry[1]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    assert h.stopped, "send never reached the FNSTACK transmit call"
+    h.stop_at = None
+    # The callback preserves registers on hardware; the harness's
+    # fire_callback does not, so snapshot and restore around it.
+    saved = {reg: h.uc.reg_read(reg) for reg in (
+        UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
+        UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
+        UC_X86_REG_IP, UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES,
+        UC_X86_REG_SS, UC_X86_REG_EFLAGS)}
+    h.fire_callback()
+    for reg, value in saved.items():
+        h.uc.reg_write(reg, value)
+    h.uc.emu_start(lin(saved[UC_X86_REG_CS], saved[UC_X86_REG_IP]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    # The send ECB must be completed — on the shared-state build
+    # its completion went to the listen ECB and InUse stayed FFh,
+    # which is the hardware lock.
+    done = h.read_game(send_ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+    # And the inbound packet must have reached the listener.
+    got = h.read_game(0x3000, len(inbound))
+    assert got[30:] == b"LOOK?"
+    assert h.read_game(listen_ecb, 36)[9] == 0
+
+
 def test_socket_reopens_after_close(installed):
     # A second IPXSETUP run in the same boot must be able to open
     # the DOOM socket again after the first run closed it.
@@ -527,6 +631,11 @@ def test_broadcast_self_delivery(installed):
     got = h.read_game(0x3000, len(packet))
     assert got[30:] == b"ANYONE?"
     assert h.read_game(recv_ecb, 36)[9] == 0
+    # The SEND ECB must also complete: delivery once overwrote
+    # the send path's ECB pointer, so the send ECB's InUse stayed
+    # FFh and a game polling it (DOOM does) spun forever.
+    done = h.read_game(send_ecb, 36)
+    assert done[8] == 0 and done[9] == 0
 
 
 def test_ping_is_answered_on_next_foreground_call(installed):
