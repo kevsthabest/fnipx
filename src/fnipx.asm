@@ -140,12 +140,16 @@ old_int2f       dd 0
 ; the header: foreground calls and the deferred callback never overlap,
 ; because the callback only fires from FNSTACK service points). ---
 request_block   times 24 db 0
-; Set while foreground code owns state the delivery path also
+; Nonzero while code owns state the other delivery context also
 ; touches: a FNSTACK call being built or in flight (the shared
-; request block), or a socket/listen table mutation in progress.
-; The callback defers while this is set. A deferred packet is
-; not lost — it stays in FNSTACK's queue and the next service
-; pass notifies again.
+; request block), a socket/listen table mutation, or a receive +
+; delivery in progress (the shared rx_buffer). It is a nesting
+; COUNT, not a flag: the receive helper raises it for its own
+; call inside windows the drain and the callback already hold,
+; and only the outermost release makes the state free again.
+; Whichever context finds it nonzero defers. A deferred packet
+; is not lost — it stays in FNSTACK's queue and the next
+; service pass notifies again.
 fnstack_busy    db 0
 
 ; Scratch for the ECB currently being sent / delivered.
@@ -375,7 +379,7 @@ ret_set_cx:
 ; dynamic socket, assigned from 4002h up.
 ; ---------------------------------------------------------------------------
 do_open_socket:
-        mov byte [fnstack_busy], 1  ; table mutation: callback defers
+        inc byte [fnstack_busy]  ; table mutation: callback defers
         mov ax, dx
         xchg ah, al               ; canonical host order
         cmp ax, 0
@@ -409,17 +413,17 @@ do_open_socket:
         call ret_set_dx
         xor al, al
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .already:
         mov al, 0FFh
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .full:
         mov al, 0FEh
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; socket_in_use: AX = canonical socket number; CF set if it is in
@@ -450,7 +454,7 @@ socket_in_use:
 ; is tearing the socket down, and DOSBox drops them the same way.
 ; ---------------------------------------------------------------------------
 do_close_socket:
-        mov byte [fnstack_busy], 1  ; table mutation: callback defers
+        inc byte [fnstack_busy]  ; table mutation: callback defers
         mov ax, dx
         xchg ah, al               ; canonical host order
         mov cx, MAX_SOCKETS
@@ -460,13 +464,13 @@ do_close_socket:
         je .found
         add bx, 2
         loop .scan
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .found:
         mov word [bx], 0
         mov ax, dx                ; ECB form is the big-endian original
         call cancel_listeners_for_socket
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; cancel_listeners_for_socket: AX = socket in big-endian ECB form.
@@ -574,7 +578,7 @@ do_get_address:
 ; table; completion happens in deliver_packet.
 ; ---------------------------------------------------------------------------
 do_listen:
-        mov byte [fnstack_busy], 1  ; table mutation: callback defers
+        inc byte [fnstack_busy]  ; table mutation: callback defers
         ; DOSBox refuses a listen on a socket that is not open:
         ; the ECB completes with FFh (hardware error) and AL=FFh,
         ; and nothing is posted. Posting it anyway would let a
@@ -603,21 +607,21 @@ do_listen:
         ; (IPXSETUP is one) printf any non-zero AL as an error.
         xor al, al
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .not_open:
         mov byte [es:si+ECB_COMPLETION], 0FFh
         mov byte [es:si+ECB_INUSE], 0
         mov al, 0FFh
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .full:
         mov byte [es:si+ECB_COMPLETION], 0FEh
         mov byte [es:si+ECB_INUSE], 0
         mov al, 0FEh
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; ---------------------------------------------------------------------------
@@ -630,7 +634,7 @@ do_listen:
 ; for cancel). AL=0 on success, FFh if the ECB was not pending.
 ; ---------------------------------------------------------------------------
 do_cancel:
-        mov byte [fnstack_busy], 1  ; table mutation: callback defers
+        inc byte [fnstack_busy]  ; table mutation: callback defers
         xor bx, bx
 .scan:
         cmp bx, [listen_count]
@@ -649,7 +653,7 @@ do_cancel:
         call remove_listen_entry
         xor al, al
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .next:
         inc bx
@@ -675,7 +679,7 @@ do_cancel:
         call remove_aes_entry
         xor al, al
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 .anext:
         inc bx
@@ -683,7 +687,7 @@ do_cancel:
 .notfound:
         mov al, 0FFh
         call ret_set_al
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; ---------------------------------------------------------------------------
@@ -762,6 +766,16 @@ service_rx:
         push ds
         cmp byte [fnstack_busy], 0
         jne .done
+        inc byte [fnstack_busy]   ; hold the receive buffer for the
+                                  ; whole drain, delivery included:
+                                  ; the flag used to drop when the
+                                  ; receive call returned, so a timer
+                                  ; callback landing mid-delivery
+                                  ; received the next packet into
+                                  ; the same buffer and the delivery
+                                  ; in progress copied out the wrong
+                                  ; packet (found after DOOM froze
+                                  ; in-game on hardware, 2026-12-16)
         mov cx, 4                 ; bounded work per call; the
                                   ; counter rides the stack because
                                   ; udp_recv_rx loads CX with the
@@ -772,13 +786,15 @@ service_rx:
         call udp_recv_rx          ; BX = length on success
         pop cx
         cmp ax, 0
-        jne .done                 ; queue empty (or an error)
+        jne .release              ; queue empty (or an error)
         push cx
         mov si, rx_buffer
         call deliver_packet
         pop cx
         dec cx
         jnz .loop
+.release:
+        dec byte [fnstack_busy]
 .done:
         pop ds
         pop es
@@ -1264,7 +1280,7 @@ udp_send_tx:
         ; pumps ARP and queued RX, wrapped in a BIOS-tick-bounded outer loop
         ; because wait.S's 32,768-attempt cap can return FF07h early on fast
         ; CPUs before a real Wi-Fi ARP exchange completes (Finding 2).
-        mov byte [fnstack_busy], 1
+        inc byte [fnstack_busy]
         mov word [request_block+RQ_SIZE], 24
         mov ax, [local_port]
         mov [request_block+RQ_LOCALPORT], ax
@@ -1282,6 +1298,18 @@ udp_send_tx:
         call read_bios_tick       ; AX = start tick (0040:006C)
         mov dx, ax
         mov di, 200               ; safety iteration cap if BIOS ticks stop
+        pushf
+        pop ax
+        test ah, 2                ; IF: with interrupts off the tick
+                                  ; cannot advance and ARP cannot be
+                                  ; serviced, so a timed retry can
+                                  ; only burn its whole budget for
+                                  ; nothing — an ESR calling send is
+                                  ; exactly that context (ESRs run
+                                  ; with interrupts off), so there
+                                  ; the first attempt is the budget
+        jnz .retry
+        mov di, 1
 .retry:
         mov word [request_block+RQ_TIMEOUT], 18  ; ~1 s slice per FNSTACK wait
         mov si, request_block
@@ -1306,7 +1334,7 @@ udp_send_tx:
 .done:
         pop di
         pop dx
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; read_bios_tick: returns low 16 bits of BIOS tick counter (0040:006C) in AX.
@@ -1327,7 +1355,7 @@ read_bios_tick:
 ; drains what deferred service already queued. The callback path
 ; must pass 0 — callbacks may never wait.
 udp_recv_rx:
-        mov byte [fnstack_busy], 1
+        inc byte [fnstack_busy]
         mov word [request_block+RQ_SIZE], 24
         mov word [request_block+RQ_TIMEOUT], ax
         mov ax, [local_port]
@@ -1344,7 +1372,7 @@ udp_recv_rx:
         jne .err
         mov bx, [request_block+RQ_ACTUAL]
 .err:
-        mov byte [fnstack_busy], 0
+        dec byte [fnstack_busy]
         ret
 
 ; ---------------------------------------------------------------------------
@@ -1372,12 +1400,18 @@ fnstack_callback:
         jne .out                  ; a foreground call owns the
                                   ; request block; FNSTACK will
                                   ; notify again on its next pass
+        inc byte [fnstack_busy]   ; hold the buffer through the
+                                  ; delivery too, so a foreground
+                                  ; drain defers until we finish
+                                  ; (the mirror of service_rx)
         xor ax, ax                ; timeout 0 — callbacks never wait
         call udp_recv_rx
         cmp ax, 0
-        jne .out
+        jne .release
         mov si, rx_buffer
         call deliver_packet       ; BX = length from udp_recv_rx
+.release:
+        dec byte [fnstack_busy]
 .out:
         pop es
         pop ds

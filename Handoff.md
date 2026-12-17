@@ -404,6 +404,49 @@ via AGENTD on 2026-12-16 23:55, hash-verified MATCH
 session shape as the 23:45 run, judged by feel on both
 screens.
 
+## Lag A/B result + a second freeze (2026-12-16 23:57)
+
+The A/B ran: DOOM connected, played a few moments, FPS "a tad
+better but still not great" — then froze again, and this time
+**Ctrl-Alt-Del did not answer**; the device was restarted.
+So the drain was one term of the lag, not the whole of it
+(what remains is consistent with the link's measured 27–81 ms
+round trips, which lockstep DOOM wears directly), and the
+freeze is now twice-reproduced in connected play on two
+different builds — a hard wedge with interrupts dead, not a
+packet-logic stall (the 21:51 spin left CAD alive; this does
+not).
+
+One real FNIPX race was found and fixed offline the same
+night: the busy flag dropped when the receive call returned,
+but delivery still reads the packet out of the shared
+rx_buffer — a timer callback landing in that window received
+the next packet into the same buffer, so the foreground
+delivery copied the wrong packet onward (and both contexts
+raced the listen table). The flag is now a nesting count held
+across receive + delivery by both the drain and the callback.
+In the same pass, sends now fail fast when entered with
+interrupts off (an ESR calling send): the timed ARP retry can
+never make progress there — no tick advance, no ARP service —
+so it makes one attempt instead of burning its whole budget
+with interrupts dead. Two new tests, both canary-verified
+failing on the A/B build; suite 35 green. FNIPX.COM 6,189
+bytes, SHA-256
+`fbce8f2629fa93093f241e7a76a26452191a00fc5effea558cb29a02ea659906`.
+
+The freeze itself is **not** indicted to FNIPX by this: the
+race corrupts packets (stalls, desync), it does not wedge the
+CPU with interrupts off. Remaining suspects for the hard
+freeze are the interrupt-context layers FNIPX sits on —
+FNSTACK's callback machinery under sustained game load, and
+Option 6's audio ISR, which has frozen DOOM on this machine
+before (the THROTTLE saga). Isolation proposal for the next
+hardware session, one control run: the same DOOM session with
+sound off (or a bench boot without the audio stack). If it
+survives, the wedge is the audio interaction; if it still
+freezes, attention moves to the FNSTACK callback path with
+FNIPX as its first real consumer.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for

@@ -255,6 +255,10 @@ class Harness:
             self.uc.reg_write(reg, seg)
 
     def run_install(self):
+        # A DOS prompt runs with interrupts on; model that,
+        # because the resident send path reads IF to decide
+        # whether a timed retry can ever make progress.
+        self.uc.reg_write(UC_X86_REG_EFLAGS, 0x0202)
         self.uc.emu_start(lin(TSR_SEG, 0x100), lin(SENTINEL_SEG, SENTINEL_OFF))
 
     # Call a resident far entry with an interrupt frame (IP, CS, FLAGS)
@@ -272,6 +276,9 @@ class Harness:
         uc.reg_write(UC_X86_REG_SP, sp)
         for reg, value in regs.items():
             uc.reg_write(reg, value)
+        # Foreground callers run with interrupts on (see
+        # run_install); ESR-context tests clear IF themselves.
+        uc.reg_write(UC_X86_REG_EFLAGS, 0x0202)
         # Unicorn resolves the start address through the current CS,
         # which a previous call's IRET left pointing at the sentinel
         # segment — set CS to the target segment first.
@@ -859,6 +866,121 @@ def test_foreground_calls_pump_the_receive_queue(installed):
     for i in range(4, 6):
         got = h.read_game(0x3000 + 0x100 * i, len(packets[i]))
         assert got[30:] == b"TIC%d" % i
+
+
+def test_callback_cannot_clobber_a_foreground_delivery(installed):
+    # The busy flag used to drop when udp_recv_rx returned, but
+    # the delivery that follows still reads the packet out of the
+    # shared rx_buffer. A timer callback landing in that window
+    # received the NEXT packet into the same buffer, so the
+    # foreground delivery copied the wrong packet into the game's
+    # ECB (and the callback's own delivery raced the same listen
+    # table). Reproduced by stopping a foreground drain at
+    # deliver_packet's entry — first packet in the buffer,
+    # delivery not yet started — and firing the callback there.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb_a = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb_a})
+    ecb_b = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x3400, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb_b})
+    p1 = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                    b"\0" * 4, PEER_NODE, GAME_SOCKET, b"FIRST!")
+    p2 = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                    b"\0" * 4, PEER_NODE, GAME_SOCKET, b"SECOND")
+    h.mock.inbound.append(p1)
+
+    # Drive a relinquish by hand so it can be stopped mid-drain.
+    h.stop_at = lin(TSR_SEG, _label_offset("deliver_packet"))
+    sp = 0x8000
+    h.uc.mem_write(lin(GAME_SEG, sp),
+                   struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+    h.uc.reg_write(UC_X86_REG_SS, GAME_SEG)
+    h.uc.reg_write(UC_X86_REG_SP, sp)
+    for reg, value in {UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x000A,
+                       UC_X86_REG_CX: 0, UC_X86_REG_DX: 0,
+                       UC_X86_REG_SI: 0, UC_X86_REG_DI: 0,
+                       UC_X86_REG_DS: GAME_SEG,
+                       UC_X86_REG_ES: GAME_SEG}.items():
+        h.uc.reg_write(reg, value)
+    h.uc.reg_write(UC_X86_REG_CS, entry[0])
+    h.uc.emu_start(lin(entry[0], entry[1]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    assert h.stopped, "drain never reached its delivery"
+    h.stop_at = None
+    # The second packet arrives in exactly that window.
+    h.mock.inbound.append(p2)
+    saved = {reg: h.uc.reg_read(reg) for reg in (
+        UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
+        UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
+        UC_X86_REG_IP, UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES,
+        UC_X86_REG_SS, UC_X86_REG_EFLAGS)}
+    h.fire_callback()
+    for reg, value in saved.items():
+        h.uc.reg_write(reg, value)
+    # Deferred: second packet still queued, first ECB untouched.
+    assert len(h.mock.inbound) == 1
+    assert h.read_game(ecb_a + 8, 1) == b"\xfe"
+    # Resume: the first delivery completes with the FIRST packet.
+    h.uc.emu_start(lin(saved[UC_X86_REG_CS], saved[UC_X86_REG_IP]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    got = h.read_game(0x3000, len(p1))
+    assert got[30:] == b"FIRST!"
+    # And the second packet is delivered by the next drain.
+    plain_call(h, entry, 0x000A)
+    got = h.read_game(0x3400, len(p2))
+    assert got[30:] == b"SECOND"
+
+
+def test_send_with_interrupts_off_makes_one_attempt(installed):
+    # ESRs run with interrupts off, and an ESR may itself send.
+    # In that context the BIOS tick cannot advance and ARP cannot
+    # be serviced, so udp_send_tx's timed retry (three ~1 s slices
+    # inside a 200-iteration cap) can only burn its whole budget
+    # with the machine's interrupts dead. The send now checks IF
+    # on entry and makes a single attempt there. The emulator's
+    # mock collapses timed waits, so the discriminator is the
+    # FNSTACK send-attempt count: 1, not 200.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    # The send the ESR will issue: unicast packet + ECB (no ESR).
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"REPLY!")
+    h.write_game(0x2000, packet)
+    send_ecb = h.make_ecb(0x1800, GAME_SOCKET_WIRE,
+                          [(0x2000, len(packet))])
+    # ESR stub at game 0x0400: CLI; ES = game segment; far-call
+    # the IPX entry (pointer stored at game 0x0500) with BX=3,
+    # ES:SI = the send ECB; then mark game 0x0600 and RETF.
+    h.uc.mem_write(lin(GAME_SEG, 0x0500),
+                   struct.pack("<HH", entry[1], entry[0]))
+    stub = bytes([
+        0xFA,                               # cli
+        0xB8, 0x00, 0x20,                   # mov ax, GAME_SEG
+        0x8E, 0xC0,                         # mov es, ax
+        0xBE, 0x00, 0x18,                   # mov si, 0x1800
+        0xBB, 0x03, 0x00,                   # mov bx, 3 (send)
+        0x30, 0xC0,                         # xor al, al
+        0x26, 0xFF, 0x1E, 0x00, 0x05,       # call far es:[0x0500]
+        0x26, 0xC6, 0x06, 0x00, 0x06, 0xAA,  # mov byte es:[0x0600], 0xAA
+        0xCB,                               # retf
+    ])
+    h.write_game(0x0400, stub)
+    listen_ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE,
+                            [(0x3000, 512)], esr_off=0x0400)
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
+    h.mock.send_wouldblock_count = 10000    # the neighbour never answers
+    inbound = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                         b"\0" * 4, PEER_NODE, GAME_SOCKET, b"LOOK?")
+    h.mock.inbound.append(inbound)
+    attempts_before = len(h.mock.send_timeouts_seen)
+    plain_call(h, entry, 0x000A)            # drains -> ESR -> send
+    assert h.read_game(0x0600, 1) == b"\xaa"   # the ESR got control back
+    done = h.read_game(send_ecb, 36)
+    assert done[8] == 0 and done[9] == 0xFE    # send completed, undeliverable
+    assert len(h.mock.send_timeouts_seen) == attempts_before + 1
 
 
 def test_socket_reopens_after_close(installed):
