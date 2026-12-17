@@ -398,6 +398,12 @@ IPXSETUP search, in-game) and whether Ctrl-Alt-Del answered
 are not yet known — asked. Not enough to indict a component;
 the same build connected and played an hour earlier.
 
+The service_rx build above was staged to C:\FNTEST\FNIPX.COM
+via AGENTD on 2026-12-16 23:55, hash-verified MATCH
+(`ad3de804…`). The next session is the lag A/B: same DOOM
+session shape as the 23:45 run, judged by feel on both
+screens.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
