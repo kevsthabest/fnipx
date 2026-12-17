@@ -348,6 +348,8 @@ binary; suite 32 green. FNIPX.COM 6,129 bytes, SHA-256
 Note: the resident size grew (~0.5 KB of code + tables), so
 the SPEC §6 combined S6CHECK /M reading (602 KiB) should be
 refreshed with this build at the next hardware session.
+Staged to C:\FNTEST\FNIPX.COM via AGENTD the same evening,
+hash-verified MATCH.
 
 Still unexplained: the 21:21 second-run instant exit to the
 prompt (socket-reopen path verified clean in the harness). If
