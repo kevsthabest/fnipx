@@ -200,7 +200,65 @@ DOSBox owns UDP 213.
   socket 0x869B.
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
-| 2026-12-16 | FNIPX seat | PLAN Step 3 — first light: two-player DOOM, DynaBook + DOSBox client on the live STARTSERVER | agent/fnipx/hw-findings-fix | in progress — prep done (below), game run is the owner's console work |
+| 2026-12-16 | FNIPX seat | PLAN Step 3 — first light: two-player DOOM, DynaBook + DOSBox client on the live STARTSERVER | agent/fnipx/hw-findings-fix | in progress — prep done (below); first run hung in IPXSETUP, root cause found (below) |
+| 2026-12-16 | FNIPX seat | IPXSETUP hang fix — split the far-call entry (RETF) from the INT 7Ah entry (IRET); FNTEST and harness to the real plain-call convention | agent/fnipx/ipxsetup-frame-fix | built + emulator-verified (below); hardware retest owed |
+
+## IPXSETUP hang fix (2026-12-16)
+
+- The two entries now share the register-frame body through a
+  macro and differ only in the exit: `int7a_handler` ends in
+  IRET, `ipx_entry_far` in RETF. All dispatch frame offsets are
+  unchanged (the body is byte-for-byte the old common path).
+- `do_listen` returns AL=0 on success and AL=FEh when the table
+  is full, instead of leaving the caller's AL standing.
+- FNTEST calls the far entry plainly now (the five PUSHFs are
+  gone; FNTEST.COM shrank by exactly those 5 bytes), and the
+  harness has `test_far_entry_plain_call_like_ipxsetup`: it
+  fetches the entry via INT 2Fh, replays IPXSETUP's init
+  (OpenSocket, GetLocalAddress, Listen) as plain far calls, and
+  asserts SP and FLAGS integrity across each return. It fails
+  against the pre-fix binary at the SP assertion and passes now.
+- Builds: FNIPX.COM 5,545 bytes, SHA-256
+  `eab3ba6cb40e5ff759da904fb2e71be822b82d6244786eb87eefc305bcc2723c`;
+  FNTEST.COM 1,551 bytes, SHA-256
+  `a65e8457f9e8702c5dc478006be7542258a3a3ca029d627af9b86d688a36e839`.
+  Full suite 19 green. Hardware retest (IPXSETUP on the DynaBook
+  reaching its node search and finding the DOSBox player) is the
+  proof still owed — emulator green is a smoke result for a bug
+  that only real consumers triggered.
+
+## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
+
+First light attempt: DOSBox-side IPXSETUP reached "searching for
+player 2"; the DynaBook side hung hard right after printing
+"Communicating with interrupt vector 0x61" — no searching prompt,
+keyboard dead, power-cycle recovery. A disassembly pass over
+IPXSETUP.EXE itself (LZEXE-unpacked, instruction-level; full
+report in the FNIPX seat's workspace notes) found the cause in
+FNIPX, not in the game:
+
+**FNIPX's far entry point exits with IRET, but real IPX consumers
+call that entry with a plain FAR CALL.** IPXSETUP never issues
+INT 7Ah and never PUSHFs: it takes the entry point from
+INT 2Fh AX=7A00h and calls it as `mov bx,<fn>` + `call dword ptr`
+(six call sites, all plain). FNIPX merged its far entry with the
+INT 7Ah handler behind one IRET, on the assumption that far
+callers build an interrupt frame with PUSHF + CALL FAR. On a plain
+call, IRET pops one word too many — the caller's saved BP becomes
+the FLAGS (a cleared IF is why the keyboard died) — and the
+wrapper's own return unwinds onto the socket argument (0x9B86) as
+a code address. The first call after the vector line is
+OpenSocket, so the hang lands exactly there. DOSBox's IPX entry
+returns with RETF, which is why the same binary works there.
+FNTEST and the Unicorn harness both used the PUSHF frame FNIPX
+was designed for, so neither could see it. Fix on
+`agent/fnipx/ipxsetup-frame-fix`: separate entries sharing the
+dispatch core — INT 7Ah keeps IRET, the far entry returns RETF —
+plus `do_listen` now returns AL=0 on success (it left the caller's
+AL standing; IPXSETUP only printfs it, but the contract is the
+contract), FNTEST drops its PUSHFs, and the harness gains a
+plain-call IPXSETUP-shaped regression test asserting SP and FLAGS
+integrity across the call.
 
 ## Step 3 prep (2026-12-16)
 

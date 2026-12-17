@@ -146,26 +146,29 @@ work_src_off    dw 0            ; running source offset in fragment copies
 ; ---------------------------------------------------------------------------
 ; IPX entry points
 ;
-; Games reach IPX two ways: INT 7Ah, and the far-call entry handed out
-; by INT 2Fh AX=7A00h. Both land in ipx_common with an interrupt-style
-; frame on the stack: the far entry pushes flags first so a single
-; IRET serves both. Register contract is the classic IPX one: BX is
-; the function number; handlers return register values by patching the
-; saved frame through dispatch_bp (see ret_set_* below).
+; Games reach IPX two ways, and the two ways have different frame
+; contracts — they are NOT interchangeable:
+;
+; - INT 7Ah: the CPU pushes FLAGS, CS, IP; the handler must exit
+;   with IRET.
+; - The far entry handed out by INT 2Fh AX=7A00h: consumers call
+;   it with a plain FAR CALL (IP, CS only) and it must exit with
+;   RETF. That is the documented IPX entry-point contract, and
+;   IPXSETUP.EXE is the dissected proof: six plain call sites, no
+;   PUSHF, no INT 7Ah anywhere in the binary.
+;
+; An earlier build merged both entries behind a single IRET on the
+; assumption that far callers PUSHF first. On a plain call the
+; IRET popped one word too many — the caller's saved BP became
+; the FLAGS (a cleared IF is what killed the keyboard) — and the
+; caller unravelled onto its own argument as a code address:
+; IPXSETUP hung hard on the DynaBook, 2026-12-16. The two entries
+; below share the register-frame body (handlers return register
+; values by patching the saved frame through dispatch_bp, see
+; ret_set_* below) and differ only in the exit instruction.
 ; ---------------------------------------------------------------------------
 
-; The far entry and the interrupt entry are the same code path: both
-; are exited with IRET, so both require an interrupt-shaped frame.
-; Interrupt entry gets one from the CPU; far callers build one the
-; documented way — PUSHF then CALL FAR — exactly as games do with
-; real IPX. (An earlier build pushed flags here instead, which
-; reversed the frame order and IRET'd into low memory: found by
-; FNTEST in the guest run, 2026-12-16.)
-ipx_entry_far:
-int7a_handler:
-        jmp ipx_common
-
-ipx_common:
+%macro IPX_FRAME 0
         push ax
         push bx
         push cx
@@ -187,7 +190,15 @@ ipx_common:
         pop cx
         pop bx
         pop ax
+%endmacro
+
+int7a_handler:
+        IPX_FRAME
         iret
+
+ipx_entry_far:
+        IPX_FRAME
+        retf
 
 ; dispatch_bp points at ipx_dispatch's own frame, from which the
 ; caller's saved registers sit at fixed offsets: with BP set just
@@ -503,10 +514,17 @@ do_listen:
         mov ax, [es:si+ECB_SOCKET]
         mov [listen_table+bx+4], ax
         inc word [listen_count]
+        ; AL is the return value: 0 on success. Leaving the
+        ; caller's AL standing is a contract violation — consumers
+        ; (IPXSETUP is one) printf any non-zero AL as an error.
+        xor al, al
+        call ret_set_al
         ret
 .full:
         mov byte [es:si+ECB_COMPLETION], 0FEh
         mov byte [es:si+ECB_INUSE], 0
+        mov al, 0FEh
+        call ret_set_al
         ret
 
 ; ---------------------------------------------------------------------------

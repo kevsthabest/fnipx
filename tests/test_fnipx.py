@@ -328,25 +328,60 @@ def installed():
     return h
 
 
-def test_far_entry_call_like_a_game(installed):
-    # Games reach IPX through the far entry handed out by the
-    # INT 2Fh 7A00h probe, calling it with PUSHF + CALL FAR — an
-    # interrupt-shaped frame, exited by IRET. The far entry shares
-    # its address with the INT 7Ah vector target; call it that way
-    # (far_call with an interrupt frame) and expect a clean return.
-    # Regression: an earlier build pushed flags at the far entry,
-    # reversing the frame and IRETing into low memory — FNTEST
-    # caught it in the guest run, the INT-only tests could not.
+def test_far_entry_plain_call_like_ipxsetup(installed):
+    # Real IPX consumers reach IPX through the far entry handed out
+    # by INT 2Fh AX=7A00h, and they call it with a PLAIN far call —
+    # no PUSHF — function number in BX, expecting a RETF that
+    # consumes exactly the 4-byte call frame. (IPXSETUP.EXE is the
+    # dissected proof: six plain call sites, zero PUSHF, zero
+    # INT 7Ah.) FNIPX once exited that entry with IRET, which pops
+    # one word too many and destroyed DOOM's IPXSETUP on hardware:
+    # the caller's saved BP became the FLAGS and the wrapper's
+    # return unwound onto the socket argument as a code address.
+    # The sharp discriminator is SP: a correct RETF leaves it at
+    # frame+4; the IRET build leaves it 2 higher.
     h = installed
-    vec = h.uc.mem_read(0x7A * 4, 4)
+    # Fetch the far entry from the resident INT 2Fh handler, the
+    # way a game does (interrupt frame: it IS an interrupt handler).
+    vec = h.uc.mem_read(0x2F * 4, 4)
     off, seg = struct.unpack("<HH", vec)
-    regs = {UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0009,
-            UC_X86_REG_ES: GAME_SEG, UC_X86_REG_SI: 0x3000,
-            UC_X86_REG_DS: GAME_SEG}
-    h.far_call(seg, off, regs)
+    regs = {UC_X86_REG_AX: 0x7A00, UC_X86_REG_BX: 0, UC_X86_REG_CX: 0,
+            UC_X86_REG_DX: 0, UC_X86_REG_SI: 0, UC_X86_REG_DI: 0,
+            UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG}
+    out = h.far_call(seg, off, regs)
+    entry_seg, entry_off = out[UC_X86_REG_ES], out[UC_X86_REG_DI]
+    assert entry_seg == TSR_SEG and entry_off != 0
+
+    def plain(fn, overrides=None):
+        regs = {UC_X86_REG_AX: 0, UC_X86_REG_BX: fn, UC_X86_REG_CX: 0,
+                UC_X86_REG_DX: 0, UC_X86_REG_SI: 0, UC_X86_REG_DI: 0,
+                UC_X86_REG_DS: GAME_SEG, UC_X86_REG_ES: GAME_SEG}
+        if overrides:
+            regs.update(overrides)
+        # Canary above the call frame: an IRET exit pops it as
+        # FLAGS (0xFFFF has DF set, which no sane return shows).
+        h.uc.mem_write(lin(GAME_SEG, 0x8004), struct.pack("<H", 0xFFFF))
+        out = h.far_call(entry_seg, entry_off, regs, retf=True)
+        assert h.uc.reg_read(UC_X86_REG_SP) == 0x8004
+        assert h.uc.reg_read(UC_X86_REG_EFLAGS) & 0xFFFF != 0xFFFF
+        return out
+
+    # IPXSETUP's init sequence, verbatim: OpenSocket (AL=0
+    # short-lived, DX = socket 0x869B in network order 0x9B86),
+    # GetLocalAddress, then ListenForPacket posts.
+    out = plain(0x0000, {UC_X86_REG_DX: 0x9B86})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    assert out[UC_X86_REG_DX] == 0x9B86
+    plain(0x0009, {UC_X86_REG_SI: 0x3000})
     got = h.read_game(0x3000, 10)
     assert got[0:4] == b"\x00" * 4
     assert got[4:10] == OUR_NODE
+    # Listen returns AL=0 on success even when the caller entered
+    # with junk in AL (IPXSETUP printf's any non-zero AL).
+    ecb = h.make_ecb(0x4000, struct.pack(">H", GAME_SOCKET),
+                     [(0x5000, 600)])
+    out = plain(0x0004, {UC_X86_REG_AX: 0x42, UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
 
 
 def test_install_registers_and_goes_resident(installed):

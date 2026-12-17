@@ -1,8 +1,14 @@
 ; FNTEST — guest-side IPX probe for the FNIPX guest run.
 ;
 ; Exercises FNIPX the way a game would, through the IPX far entry
-; handed out by INT 2Fh AX=7A00h, and prints one result line per
-; stage so the guest console log is the evidence:
+; handed out by INT 2Fh AX=7A00h, called with PLAIN far calls (no
+; PUSHF) — the real entry-point contract, the one IPXSETUP uses.
+; (FNTEST once PUSHF'd before its calls, matching a wrong FNIPX
+; assumption instead of the real convention; the pair of them
+; agreed with each other and both disagreed with actual games,
+; which is how the IPXSETUP hang shipped. 2026-12-16.)
+; Prints one result line per stage so the guest console log is
+; the evidence:
 ;
 ;   FNTEST ADDR OK     address adopted, network 0, node nonzero
 ;   FNTEST BCAST OK    received the host peer's discovery broadcast
@@ -41,7 +47,6 @@ start:
         mov si, addr_buf
         push cs
         pop es
-        pushf
         call far [ipx_entry]
         cmp word [addr_buf], 0          ; network must be 0 (A.3)
         jne fail_addr
@@ -61,7 +66,6 @@ start:
         mov bx, 0
         mov al, 0                       ; short-lived longevity
         mov dx, 9B86h                   ; 0x869B in high-low order
-        pushf
         call far [ipx_entry]
         cmp al, 0
         jne fail_open
@@ -89,7 +93,6 @@ start:
         mov si, ecb2
         push cs
         pop es
-        pushf
         call far [ipx_entry]
         cmp byte [ecb2 + ECB_COMPLETION], 0
         jne fail_reply
@@ -126,7 +129,6 @@ post_listen:
         mov word [ecb + ECB_FRAGS + 4], 600
         mov bx, 4
         mov si, ecb
-        pushf
         call far [ipx_entry]
         ret
 
@@ -146,7 +148,6 @@ wait_ecb:
         push cx
         push dx
         mov bx, 0Ah
-        pushf
         call far [ipx_entry]
         pop dx
         pop cx
