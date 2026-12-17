@@ -449,13 +449,107 @@ def _label_offset(name):
     subprocess.run([nasm, "-f", "bin", "-o", "/dev/null", "-l", lst,
                     str(ROOT / "src" / "fnipx.asm")], check=True)
     lines = Path(lst).read_text(errors="replace").splitlines()
+    define = re.compile(r"\b" + re.escape(name) +
+                        r"\s*(?::|times\b|dw\b|db\b|resb\b)")
     for i, line in enumerate(lines):
-        if line.rstrip().endswith(name + ":"):
+        if define.search(line):
+            m = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", line)
+            if m:
+                return int(m.group(1), 16) + 0x100
             for nxt in lines[i + 1:]:
                 m = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", nxt)
                 if m:
                     return int(m.group(1), 16) + 0x100
     raise AssertionError(f"label {name} not in listing")
+
+
+def _instruction_offset(label, byte_needle):
+    """Runtime offset of the first instruction at or after `label`
+    whose NASM listing byte dump contains `byte_needle`."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    nasm = shutil.which("nasm")
+    assert nasm, "nasm is required to locate instructions"
+    with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
+        lst = tf.name
+    subprocess.run([nasm, "-f", "bin", "-o", "/dev/null", "-l", lst,
+                    str(ROOT / "src" / "fnipx.asm")], check=True)
+    lines = Path(lst).read_text(errors="replace").splitlines()
+    in_range = False
+    for line in lines:
+        if line.rstrip().endswith(label + ":"):
+            in_range = True
+            continue
+        if in_range:
+            m = re.match(r"\s*\d+\s+([0-9A-F]{8})\s+(\S+)", line)
+            if m and byte_needle in m.group(2):
+                return int(m.group(1), 16) + 0x100
+    raise AssertionError(f"no {byte_needle} instruction after {label}")
+
+
+def test_callback_cannot_rewrite_an_inflight_request_block(installed):
+    # udp_send_tx and the callback's udp_recv_rx build the SAME
+    # FNSTACK request block. A callback landing after a foreground
+    # send had built the block but before it issued the call
+    # rewrote the block as a receive — the send then went out
+    # with the receive's buffer and capacity, or vanished. The
+    # callback now defers while a foreground FNSTACK call is in
+    # flight; the packet waits in FNSTACK's queue for a later pass.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    listen_ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
+    inbound = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                         b"\0" * 4, PEER_NODE, GAME_SOCKET, b"LOOK?")
+    h.mock.inbound.append(inbound)
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"PINGPONG")
+    h.write_game(0x2000, packet)
+    send_ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE,
+                          [(0x2000, len(packet))])
+
+    block_off = _label_offset("request_block")
+    h.stop_at = lin(TSR_SEG, _instruction_offset("udp_send_tx", "CD2F"))
+    sp = 0x8000
+    h.uc.mem_write(lin(GAME_SEG, sp),
+                   struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+    h.uc.reg_write(UC_X86_REG_SS, GAME_SEG)
+    h.uc.reg_write(UC_X86_REG_SP, sp)
+    for reg, value in {UC_X86_REG_AX: 0, UC_X86_REG_BX: 0x0003,
+                       UC_X86_REG_CX: 0, UC_X86_REG_DX: 0,
+                       UC_X86_REG_SI: send_ecb, UC_X86_REG_DI: 0,
+                       UC_X86_REG_DS: GAME_SEG,
+                       UC_X86_REG_ES: GAME_SEG}.items():
+        h.uc.reg_write(reg, value)
+    h.uc.reg_write(UC_X86_REG_CS, entry[0])
+    h.uc.emu_start(lin(entry[0], entry[1]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    assert h.stopped, "send never reached its FNSTACK call"
+    h.stop_at = None
+    block_before = bytes(h.uc.mem_read(lin(TSR_SEG, block_off), 24))
+    saved = {reg: h.uc.reg_read(reg) for reg in (
+        UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
+        UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
+        UC_X86_REG_IP, UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES,
+        UC_X86_REG_SS, UC_X86_REG_EFLAGS)}
+    h.fire_callback()
+    for reg, value in saved.items():
+        h.uc.reg_write(reg, value)
+    # Deferred: packet still queued, block byte-identical.
+    assert len(h.mock.inbound) == 1
+    assert bytes(h.uc.mem_read(lin(TSR_SEG, block_off), 24)) == block_before
+    # Resume: the send completes normally.
+    h.uc.emu_start(lin(saved[UC_X86_REG_CS], saved[UC_X86_REG_IP]),
+                   lin(SENTINEL_SEG, SENTINEL_OFF))
+    done = h.read_game(send_ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+    # Next pass: the callback delivers the queued packet.
+    h.fire_callback()
+    got = h.read_game(0x3000, len(inbound))
+    assert got[30:] == b"LOOK?"
 
 
 def test_inbound_delivery_during_send_cannot_steal_the_send_ecb(installed):
@@ -524,6 +618,95 @@ def test_inbound_delivery_during_send_cannot_steal_the_send_ecb(installed):
     got = h.read_game(0x3000, len(inbound))
     assert got[30:] == b"LOOK?"
     assert h.read_game(listen_ecb, 36)[9] == 0
+
+
+def test_cancel_lives_on_function_6_not_5(installed):
+    # DOSBox (the SPEC's normative reference) and the classic IPX
+    # table agree: cancel is BX=0006; BX=0005/0007 are the AES
+    # schedule functions. FNIPX once cancelled on 5 — a game
+    # cancelling on 6 got "unknown function" and its ECB stayed
+    # posted, and a game scheduling on 5 would have had its ECB
+    # cancelled out from under it.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
+    # BX=5 must NOT cancel it (AES is not implemented; AL=FFh is
+    # the honest refusal, and the listener stays posted).
+    out = plain_call(h, entry, 0x0005, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0xFF
+    assert h.read_game(ecb, 36)[8] == 0xFE
+    # BX=6 cancels: completion FCh, in-use cleared, AL=0.
+    out = plain_call(h, entry, 0x0006, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0xFC
+    # Cancelling a non-pending ECB reports FFh.
+    out = plain_call(h, entry, 0x0006, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0xFF
+
+
+def test_listen_on_unopened_socket_is_refused(installed):
+    # DOSBox refuses a listen on a socket that is not open:
+    # AL=FFh, ECB completed with FFh (hardware error), not posted.
+    h = installed
+    entry = far_entry(h)
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    out = plain_call(h, entry, 0x0004,
+                     {UC_X86_REG_AX: 0x42, UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0xFF
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0xFF
+
+
+def test_aux_functions_return_their_cx_values(installed):
+    # DOSBox: get local target returns CX=1 (expected transit
+    # time); get packet size and get max packet size return CX=0.
+    # FNIPX once left the caller's CX standing in all three.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    out = plain_call(h, entry, 0x0002,
+                     {UC_X86_REG_CX: 0xBEEF, UC_X86_REG_SI: 0x3000,
+                      UC_X86_REG_DI: 0x3100})
+    assert out[UC_X86_REG_CX] == 1
+    out = plain_call(h, entry, 0x000D, {UC_X86_REG_CX: 0xBEEF})
+    assert out[UC_X86_REG_AX] == 1024 and out[UC_X86_REG_CX] == 0
+    out = plain_call(h, entry, 0x001A, {UC_X86_REG_CX: 0xBEEF})
+    assert out[UC_X86_REG_AX] == 1424 and out[UC_X86_REG_CX] == 0
+
+
+def test_dynamic_socket_allocation_walks_up(installed):
+    # DOSBox allocates dynamic sockets from 4002h upward, walking
+    # past numbers already in use; FNIPX once failed the second
+    # dynamic open with FFh (already open).
+    h = installed
+    entry = far_entry(h)
+    out = plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    assert out[UC_X86_REG_DX] == 0x0240     # 4002h in high-low order
+    out = plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    assert out[UC_X86_REG_DX] == 0x0340     # 4003h
+
+
+def test_failed_send_returns_ff_in_al(installed):
+    # DOSBox returns AL=FFh when a send fails (the ECB completion
+    # keeps the specific code — FDh here for an oversized packet).
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"")
+    h.write_game(0x2000, packet)
+    big = h.make_ecb(0x1000, GAME_SOCKET_WIRE,
+                     [(0x2000, len(packet)), (0x2200, 1400)])
+    h.write_game(0x2200, b"X" * 1400)
+    out = plain_call(h, entry, 0x0003, {UC_X86_REG_SI: big})
+    assert out[UC_X86_REG_AX] & 0xFF == 0xFF
+    done = h.read_game(big, 36)
+    assert done[8] == 0 and done[9] == 0xFD
 
 
 def test_socket_reopens_after_close(installed):

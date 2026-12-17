@@ -286,6 +286,51 @@ FNIPX.COM 5,559 bytes, SHA-256
 suite 22 green. Staging waits on AGENTD (down during the test
 boot).
 
+## Pre-retest contract audit (2026-12-16, at the owner's request)
+
+The whole DOS-facing surface was re-audited against the DOSBox
+source (the SPEC §4 normative reference, dispatch + constants,
+pinned 59ea9c9) before the next hardware run. Found and fixed:
+
+- **Cancel was on the wrong function number.** DOSBox and the
+  classic table put cancel at BX=0006; BX=0005/0007 are the AES
+  schedule functions. FNIPX cancelled on 5 and refused 6. DOOM
+  uses neither, which is why it shipped; a title that cancels
+  (TTDX may) would have hung. Cancel now lives on 6.
+- **Listen on an unopened socket** was posted; DOSBox refuses
+  it (AL=FFh, ECB completion FFh). Now refused the same way.
+- **CX returns**: get local target now returns CX=1, packet
+  size / max packet size return CX=0 (DOSBox values); all three
+  once left the caller's CX standing.
+- **Send failure AL** is FFh (DOSBox); the ECB completion keeps
+  the specific FEh/FDh code.
+- **Dynamic socket allocation** walks up from 4002h past in-use
+  numbers (DOSBox); a second dynamic open once failed FFh.
+- **Request-block race**: the FNSTACK callback could rebuild
+  the shared request block under an in-flight foreground send.
+  The callback now defers while a foreground call owns the
+  block — and while socket/listen table mutations run, which
+  delivery also scans. Deferred packets stay queued in FNSTACK
+  and are picked up on its next service pass.
+
+Six new tests, all failing on the pre-audit binary and passing
+now; suite 28 green. FNIPX.COM 5,728 bytes, SHA-256
+`30934175eddaaf5387f7bcf6343a07976628a53e86a06afa7ddcead65ba00dfa`.
+
+**Amendment proposed (needs the owner's ruling): AES.**
+Functions 5/7 (schedule IPX/special event) currently report
+FFh. DOSBox implements them (ECB completes after AX BIOS ticks,
+in-use FDh). No target title is proven to need AES yet — DOOM
+does not call them. Proposal: leave unimplemented unless TTDX
+or another title proves the need, mirroring SPEC §5's SPX
+posture; if a title does, a small due-tick table serviced from
+foreground dispatch is the shape.
+
+Still unexplained: the 21:21 second-run instant exit to the
+prompt (socket-reopen path verified clean in the harness). If
+it recurs, a full-screen photo showing any line above the
+prompt is the evidence that would name it.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for

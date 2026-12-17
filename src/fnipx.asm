@@ -17,9 +17,10 @@
 ; is queued and flushed from foreground context instead.
 ;
 ; Known first-build limits, recorded in Handoff.md: no AES scheduling
-; (function 6/7), no SPX (SPEC section 5), and the shared staging
-; buffers are not reentrant — an ESR that itself calls IPX send would
-; clobber a packet in flight, so ESRs here follow the common game
+; (functions 5/7), no SPX (SPEC section 5), and the send path's
+; staging buffers are not reentrant — an ESR that itself calls IPX
+; send would clobber a packet in flight, so ESRs here follow the
+; common game
 ; pattern of flag-setting only.
 ;
 ; Build: nasm -f bin -o FNIPX.COM src/fnipx.asm   (see build.py)
@@ -135,6 +136,13 @@ old_int2f       dd 0
 ; the header: foreground calls and the deferred callback never overlap,
 ; because the callback only fires from FNSTACK service points). ---
 request_block   times 24 db 0
+; Set while foreground code owns state the delivery path also
+; touches: a FNSTACK call being built or in flight (the shared
+; request block), or a socket/listen table mutation in progress.
+; The callback defers while this is set. A deferred packet is
+; not lost — it stays in FNSTACK's queue and the next service
+; pass notifies again.
+fnstack_busy    db 0
 
 ; Scratch for the ECB currently being sent / delivered.
 work_ecb_seg    dw 0
@@ -239,7 +247,7 @@ ipx_dispatch:
         je fn_send_packet
         cmp bx, 0x0004
         je fn_listen
-        cmp bx, 0x0005
+        cmp bx, 0x0006
         je fn_cancel
         cmp bx, 0x0008
         je fn_interval_marker
@@ -293,6 +301,8 @@ fn_noop:
 fn_get_packet_size:
         mov ax, 1024              ; DOSBox's answer to function 0Dh
         call ret_set_ax
+        xor ax, ax                ; DOSBox also returns CX = 0
+        call ret_set_cx
         jmp dispatch_out
 fn_spx_check:
         xor al, al                ; SPEC section 5: no SPX in v1
@@ -301,6 +311,8 @@ fn_spx_check:
 fn_get_max_packet_size:
         mov ax, IPX_MAX_PACKET
         call ret_set_ax
+        xor ax, ax                ; DOSBox also returns CX = 0
+        call ret_set_cx
         jmp dispatch_out
 dispatch_out:
         pop word [dispatch_bp]
@@ -330,6 +342,12 @@ ret_set_dx:
         mov [ss:bx+14], ax
         pop bx
         ret
+ret_set_cx:
+        push bx
+        mov bx, [dispatch_bp]
+        mov [ss:bx+16], ax
+        pop bx
+        ret
 
 ; ---------------------------------------------------------------------------
 ; Function 0: open socket. DX = socket in high-low order (games pass
@@ -340,49 +358,73 @@ ret_set_dx:
 ; dynamic socket, assigned from 4002h up.
 ; ---------------------------------------------------------------------------
 do_open_socket:
+        mov byte [fnstack_busy], 1  ; table mutation: callback defers
         mov ax, dx
         xchg ah, al               ; canonical host order
         cmp ax, 0
-        jne .have_number
+        jne .fixed
+        ; Dynamic: DOSBox starts at 4002h and walks up past numbers
+        ; already in use — a second dynamic open must not fail
+        ; just because 4002h is taken.
         mov ax, 4002h
+.dyn:
+        call socket_in_use
+        jnc .have_number
+        inc ax
+        cmp ax, 8000h
+        jb .dyn
+        jmp .full
+.fixed:
+        call socket_in_use
+        jc .already
 .have_number:
-        xor di, di                ; free-slot pointer (0 = none yet)
         mov cx, MAX_SOCKETS
         mov bx, socket_table
 .scan:
         cmp word [bx], 0
-        je .free
-        cmp [bx], ax
-        je .already
+        je .store
         add bx, 2
         loop .scan
-        cmp di, 0
-        je .full
-        jmp .store
-.free:
-        cmp di, 0
-        jne .next_free
-        mov di, bx
-.next_free:
-        add bx, 2
-        loop .scan
-        cmp di, 0
-        je .full
+        jmp .full
 .store:
-        mov bx, di
         mov [bx], ax
         xchg ah, al               ; back to high-low order for DX
         call ret_set_dx
         xor al, al
         call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 .already:
         mov al, 0FFh
         call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 .full:
         mov al, 0FEh
         call ret_set_al
+        mov byte [fnstack_busy], 0
+        ret
+
+; socket_in_use: AX = canonical socket number; CF set if it is in
+; the socket table. Preserves AX, BX, CX.
+socket_in_use:
+        push bx
+        push cx
+        mov cx, MAX_SOCKETS
+        mov bx, socket_table
+.loop:
+        cmp [bx], ax
+        je .yes
+        add bx, 2
+        loop .loop
+        clc
+        pop cx
+        pop bx
+        ret
+.yes:
+        stc
+        pop cx
+        pop bx
         ret
 
 ; ---------------------------------------------------------------------------
@@ -391,6 +433,7 @@ do_open_socket:
 ; is tearing the socket down, and DOSBox drops them the same way.
 ; ---------------------------------------------------------------------------
 do_close_socket:
+        mov byte [fnstack_busy], 1  ; table mutation: callback defers
         mov ax, dx
         xchg ah, al               ; canonical host order
         mov cx, MAX_SOCKETS
@@ -400,11 +443,13 @@ do_close_socket:
         je .found
         add bx, 2
         loop .scan
+        mov byte [fnstack_busy], 0
         ret
 .found:
         mov word [bx], 0
         mov ax, dx                ; ECB form is the big-endian original
         call cancel_listeners_for_socket
+        mov byte [fnstack_busy], 0
         ret
 
 ; cancel_listeners_for_socket: AX = socket in big-endian ECB form.
@@ -490,6 +535,8 @@ do_get_local_target:
         pop ds
         xor al, al
         call ret_set_al
+        mov ax, 1                 ; DOSBox returns CX = 1 (the
+        call ret_set_cx           ; expected transit time, one hop)
         ret
 
 ; ---------------------------------------------------------------------------
@@ -510,6 +557,15 @@ do_get_address:
 ; table; completion happens in deliver_packet.
 ; ---------------------------------------------------------------------------
 do_listen:
+        mov byte [fnstack_busy], 1  ; table mutation: callback defers
+        ; DOSBox refuses a listen on a socket that is not open:
+        ; the ECB completes with FFh (hardware error) and AL=FFh,
+        ; and nothing is posted. Posting it anyway would let a
+        ; game wait on a socket that can never be opened under it.
+        mov ax, [es:si+ECB_SOCKET]
+        xchg ah, al               ; canonical host order
+        call socket_in_use
+        jnc .not_open
         ; Mark the ECB in-use as listening, as DOSBox does — games
         ; poll this flag to learn when a packet has landed.
         mov byte [es:si+ECB_INUSE], 0FEh
@@ -530,20 +586,35 @@ do_listen:
         ; (IPXSETUP is one) printf any non-zero AL as an error.
         xor al, al
         call ret_set_al
+        mov byte [fnstack_busy], 0
+        ret
+.not_open:
+        mov byte [es:si+ECB_COMPLETION], 0FFh
+        mov byte [es:si+ECB_INUSE], 0
+        mov al, 0FFh
+        call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 .full:
         mov byte [es:si+ECB_COMPLETION], 0FEh
         mov byte [es:si+ECB_INUSE], 0
         mov al, 0FEh
         call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 
 ; ---------------------------------------------------------------------------
-; Function 5: cancel event. ES:SI -> ECB. A posted listener is removed
+; Function 6: cancel event. (BX=0005h/0007h are the AES schedule
+; functions in the real table — DOSBox's dispatch is the proof —
+; and an earlier FNIPX build cancelled on 5, which would have
+; destroyed a scheduled ECB and refused a real cancel. AES itself
+; is not implemented; 5 and 7 report FFh like any unimplemented
+; function.) ES:SI -> ECB. A posted listener is removed
 ; and completed as cancelled, without an ESR call (the IPX contract
 ; for cancel). AL=0 on success, FFh if the ECB was not pending.
 ; ---------------------------------------------------------------------------
 do_cancel:
+        mov byte [fnstack_busy], 1  ; table mutation: callback defers
         xor bx, bx
 .scan:
         cmp bx, [listen_count]
@@ -562,6 +633,7 @@ do_cancel:
         call remove_listen_entry
         xor al, al
         call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 .next:
         inc bx
@@ -569,6 +641,7 @@ do_cancel:
 .notfound:
         mov al, 0FFh
         call ret_set_al
+        mov byte [fnstack_busy], 0
         ret
 
 ; ---------------------------------------------------------------------------
@@ -655,9 +728,13 @@ do_send_packet:
 .malformed:
         mov al, 0FDh
 .finish_ecb:
-        ; AL already holds the failure code; it is both the ECB
-        ; completion code and the call return (see .complete).
+        ; AL holds the ECB completion code (FEh/FDh, DOSBox's
+        ; values); the call itself returns FFh on any send
+        ; failure, which is what DOSBox returns in AL.
+        push ax
+        mov al, 0FFh
         call ret_set_al
+        pop ax
         mov es, [work_ecb_seg]
         mov si, [work_ecb_off]
         mov [es:si+ECB_COMPLETION], al
@@ -960,6 +1037,7 @@ udp_send_tx:
         ; pumps ARP and queued RX, wrapped in a BIOS-tick-bounded outer loop
         ; because wait.S's 32,768-attempt cap can return FF07h early on fast
         ; CPUs before a real Wi-Fi ARP exchange completes (Finding 2).
+        mov byte [fnstack_busy], 1
         mov word [request_block+RQ_SIZE], 24
         mov ax, [local_port]
         mov [request_block+RQ_LOCALPORT], ax
@@ -1001,6 +1079,7 @@ udp_send_tx:
 .done:
         pop di
         pop dx
+        mov byte [fnstack_busy], 0
         ret
 
 ; read_bios_tick: returns low 16 bits of BIOS tick counter (0040:006C) in AX.
@@ -1021,6 +1100,7 @@ read_bios_tick:
 ; drains what deferred service already queued. The callback path
 ; must pass 0 — callbacks may never wait.
 udp_recv_rx:
+        mov byte [fnstack_busy], 1
         mov word [request_block+RQ_SIZE], 24
         mov word [request_block+RQ_TIMEOUT], ax
         mov ax, [local_port]
@@ -1037,6 +1117,7 @@ udp_recv_rx:
         jne .err
         mov bx, [request_block+RQ_ACTUAL]
 .err:
+        mov byte [fnstack_busy], 0
         ret
 
 ; ---------------------------------------------------------------------------
@@ -1060,6 +1141,10 @@ fnstack_callback:
         push es
         push cs
         pop ds                    ; DS = ours for the receive + dispatch
+        cmp byte [fnstack_busy], 0
+        jne .out                  ; a foreground call owns the
+                                  ; request block; FNSTACK will
+                                  ; notify again on its next pass
         xor ax, ax                ; timeout 0 — callbacks never wait
         call udp_recv_rx
         cmp ax, 0
