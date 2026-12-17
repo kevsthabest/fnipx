@@ -250,7 +250,8 @@ DOSBox owns UDP 213.
   of the line; a full-screen photo after such an exit is the
   evidence that would name it. Rebuilt FNIPX.COM 5,553 bytes,
   SHA-256 `49600fb8f58ddc6ee56f456daa2238eee17e068c0cc1e36353e56d708278484c`,
-  suite 21 green, restaged to `C:\FNTEST` hash-verified.
+  suite 21 green; staged to `C:\FNTEST` via AGENTD and
+  hash-verified (MATCH) once AGENTD was back up.
   Still open: why Player 2 was not found — needs a run with both
   ends confirmed searching simultaneously before the receive
   path is indicted.
