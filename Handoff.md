@@ -226,6 +226,10 @@ DOSBox owns UDP 213.
   reaching its node search and finding the DOSBox player) is the
   proof still owed — emulator green is a smoke result for a bug
   that only real consumers triggered.
+- Staged 2026-12-16 (owner's go): both binaries PUT to
+  `C:\FNTEST` via AGENTD and hash-verified on the DynaBook —
+  FNIPX.COM `eab3ba6c…`, FNTEST.COM `a65e8457…`. These overwrite
+  the hw-findings-fix FNIPX.COM and the PUSHF-era FNTEST.COM.
 
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
