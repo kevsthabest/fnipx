@@ -505,9 +505,12 @@ regression tests: DF=1 entry, callback FLAGS/DF, IF=0
 timeout 0, busy held during broadcast self-delivery).
 FNIPX.COM 6,252 bytes, SHA-256
 `b00afddfeae1858138429482706a6b70501a314dbed0c6acd93922cec7213a92`.
-If a freeze still reproduces on this build, the audit's
-proposed next isolation is to disable FNSTACK's INT 1Ch hook
-temporarily and run on the foreground drain alone.
+Applied and pushed at the owner's go (2026-12-17 00:21) and
+staged to C:\FNTEST\FNIPX.COM via AGENTD, hash-verified
+MATCH. If a freeze still reproduces on this build, the
+audit's proposed next isolation is to disable FNSTACK's
+INT 1Ch hook temporarily and run on the foreground drain
+alone.
 
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
