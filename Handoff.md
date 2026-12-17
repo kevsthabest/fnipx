@@ -449,6 +449,18 @@ survives, the wedge is the audio interaction; if it still
 freezes, attention moves to the FNSTACK callback path with
 FNIPX as its first real consumer.
 
+**Control run result (2026-12-17 00:05): froze again, with
+sound turned off** — on the race-fix build (`fbce8f26…`). The
+audio ISR is therefore largely cleared (caveat: "sound off"
+was the game's setting; whether the resident audio stack was
+loaded in that boot is unrecorded). The owner was playing
+from the LAZYDOG (DOSBox) side when it froze; which end
+actually wedged is unconfirmed — a DynaBook-side wedge and a
+DOSBox-side stall present identically from the PC seat in
+lockstep play. Next diagnostic step is an outside review:
+the owner is handing the repos and this issue description to
+Neon (2026-12-17).
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
