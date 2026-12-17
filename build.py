@@ -13,14 +13,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TARGETS = [
     (ROOT / "src" / "fnipx.asm", ROOT / "FNIPX.COM"),
+    (ROOT / "src" / "fnipx.asm", ROOT / "FNIPXNC.COM"),
+    (ROOT / "src" / "fnipx.asm", ROOT / "FNIPXNP.COM"),
     (ROOT / "guest" / "FNTEST.ASM", ROOT / "guest" / "FNTEST.COM"),
 ]
 
 
 def main() -> int:
     for src, out in TARGETS:
+        flags = {"FNIPXNC.COM": ["-DDIAG_NOCB"],
+                 "FNIPXNP.COM": ["-DDIAG_NOCB", "-DDIAG_PUMP"]}.get(out.name, [])
         result = subprocess.run(
-            ["nasm", "-f", "bin", "-o", str(out), str(src)],
+            ["nasm", *flags, "-f", "bin", "-o", str(out), str(src)],
             capture_output=True, text=True,
         )
         if result.returncode != 0:

@@ -147,6 +147,7 @@ Three findings from the run, each fixed and regression-tested:
 
 | Date | Who | Step claimed | Branch | State |
 |---|---|---|---|---|
+| 2026-12-17 | Codex | timeout and safety audit | agent/codex/timeout-audit | released |
 | 2026-12-16 | FNIPX seat | PLAN Step 1 — DOSBox interop audit (source verification; live-instance check pending) | agent/fnipx/step1-interop-audit | in progress — source audit done (SPEC Appendix A); A.8 live checks 1, 3, 4 PASSED/CONFIRMED 2026-12-16 against DOSBox 0.74 (below); check 2 rides with Step 3 |
 
 ## A.8 live checks against a real DOSBox peer (2026-12-16)
@@ -791,3 +792,23 @@ bench (recorded on `agent/fnstack/hardware-findings`):
   (draft PR #1); it does not state the local-port rule explicitly —
   carried as a Step 2 risk above rather than re-asked, per the
   Decision to build against the contract as-is.
+
+## 2026-12-17 - Codex - timeout and safety audit (bench only)
+
+Based on b2fe532, retaining the existing IPX entry fixes. Reject short
+frames, fragment carry, reserved socket 2 and invalid port numbers.
+Match broadcast by destination host. Rebuild both diagnostic images.
+Track sockets, listening ECBs and scheduled events by current PSP
+(FreeDOS SDA+10h). On INT 20h or INT 21h AH=00h/4Ch remove resident
+references without touching game buffers. Other exits bypassing these
+vectors remain unverified. Does not protect against machine resets.
+
+NASM 2.16.03, python build.py and python -m pytest -p no:faulthandler tests
+passed (47 tests). Three termination paths with a second PSP, invalid
+ports and fragment checks covered. SDA and interrupt chaining are mocked.
+Real kernel exit, registration, netplay and combined memory still need
+qualification. No diagnostic variant cleared for deployment.
+
+- FNIPX.COM 6617 B SHA256 21641dd3fc7e6f9145b066418ad23c0e6f6ca98f6cc89892baa361e217177a89
+- FNIPXNC.COM 6619 B SHA256 6fc14e472ca3126166955040d1a8c961a6592100460b98e49e61093660633e7a
+- FNIPXNP.COM 6624 B SHA256 980ed61ffa42acff0cc3687f082fee32450c4b7196bdd6655bc4293a657f39d1

@@ -116,7 +116,12 @@ class MockDos:
     def int21(self):
         uc = self.uc
         ah = uc.reg_read(UC_X86_REG_AH)
-        if ah == 0x09:                       # print $-terminated string
+        if ah == 0x5D:
+            uc.reg_write(UC_X86_REG_DS, 0x5000)
+            uc.reg_write(UC_X86_REG_SI, 0x100)
+            uc.mem_write(lin(0x5000, 0x110), struct.pack("<H", GAME_SEG))
+            uc.reg_write(UC_X86_REG_EFLAGS, uc.reg_read(UC_X86_REG_EFLAGS) & ~1)
+        elif ah == 0x09:                       # print $-terminated string
             ds = uc.reg_read(UC_X86_REG_DS)
             dx = uc.reg_read(UC_X86_REG_DX)
             text = self.read(ds, dx, 128).split(b"$")[0]
@@ -449,11 +454,12 @@ def _label_offset(name):
     import shutil
     import subprocess
     import tempfile
+    import os
     nasm = shutil.which("nasm")
     assert nasm, "nasm is required to locate labels"
     with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
         lst = tf.name
-    subprocess.run([nasm, "-f", "bin", "-o", "/dev/null", "-l", lst,
+    subprocess.run([nasm, "-f", "bin", "-o", os.devnull, "-l", lst,
                     str(ROOT / "src" / "fnipx.asm")], check=True)
     lines = Path(lst).read_text(errors="replace").splitlines()
     define = re.compile(r"\b" + re.escape(name) +
@@ -477,11 +483,12 @@ def _instruction_offset(label, byte_needle):
     import shutil
     import subprocess
     import tempfile
+    import os
     nasm = shutil.which("nasm")
     assert nasm, "nasm is required to locate instructions"
     with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
         lst = tf.name
-    subprocess.run([nasm, "-f", "bin", "-o", "/dev/null", "-l", lst,
+    subprocess.run([nasm, "-f", "bin", "-o", os.devnull, "-l", lst,
                     str(ROOT / "src" / "fnipx.asm")], check=True)
     lines = Path(lst).read_text(errors="replace").splitlines()
     in_range = False
@@ -1080,10 +1087,7 @@ def test_broadcast_self_delivery(installed):
                          b"\0" * 4, OUR_NODE, GAME_SOCKET, b"ANYONE?")
     h.write_game(0x2000, packet)
     send_ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x2000, len(packet))])
-    # Immediate address all FFh = broadcast.
-    ecb_bytes = bytearray(h.read_game(send_ecb, 42))
-    ecb_bytes[28:34] = b"\xff" * 6
-    h.write_game(send_ecb, bytes(ecb_bytes))
+    # The wire destination is broadcast even with a zero immediate address.
     h.ipx_call(0x0003, si=send_ecb)
     got = h.read_game(0x3000, len(packet))
     assert got[30:] == b"ANYONE?"
@@ -1250,3 +1254,44 @@ def test_broadcast_self_delivery_holds_fnstack_busy(installed):
     assert h.stopped, "broadcast self-delivery never reached deliver_packet"
     busy_val = h.uc.mem_read(lin(TSR_SEG, _label_offset("fnstack_busy")), 1)[0]
     assert busy_val > 0, "fnstack_busy was 0 during broadcast self-delivery!"
+
+
+@pytest.mark.parametrize("vector,ax", [(0x21, 0x4C01), (0x21, 0), (0x20, 0)])
+def test_exit_forgets_only_terminating_psp(vector, ax):
+    h = Harness()
+    h.uc.mem_write(vector*4, struct.pack("<HH", SENTINEL_OFF, SENTINEL_SEG))
+    h.run_install()
+    h.ipx_call(0, dx=0x9B86)
+    recv = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    h.ipx_call(4, si=recv)
+    event = h.make_ecb(0x1100, GAME_SOCKET_WIRE, [(0x3100, 64)])
+    h.ipx_call(5, ax=100, si=event)
+    psp = lin(0x5000, 0x110)
+    h.uc.mem_write(psp, struct.pack("<H", GAME_SEG + 1))
+    h.ipx_call(0, dx=0x9C86)
+    h.uc.mem_write(psp, struct.pack("<H", GAME_SEG))
+    off, seg = struct.unpack("<HH", h.uc.mem_read(vector * 4, 4))
+    h.far_call(seg, off, {UC_X86_REG_AX: ax})
+    for name in ("listen_count", "aes_count"):
+        assert h.uc.mem_read(lin(TSR_SEG, _label_offset(name)), 2) == bytes(2)
+    assert h.ipx_call(0, dx=0x9B86)["ax"] & 255 == 0
+    assert h.ipx_call(0, dx=0x9C86)["ax"] & 255 == 255
+
+
+def test_reserved_socket_and_short_or_wrapping_frame(installed):
+    h = installed
+    assert h.ipx_call(0, dx=0x0200)["ax"] & 255 == 255
+    h.ipx_call(0, dx=0x9B86)
+    for fragments in ([(0x2000, 29)], [(0x2000, 64), (0, 65535)]):
+        ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, fragments)
+        assert h.ipx_call(3, si=ecb)["ax"] & 255 == 255
+        assert h.read_game(ecb, 10)[9] == 0xFD
+
+
+@pytest.mark.parametrize("port", [0, 65536, 65537, 999999])
+def test_bad_port_rejected(port):
+    h = Harness()
+    tail = f" 192.168.2.10 {port}\\r".encode()
+    h.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail)-1])+tail)
+    h.run_install()
+    assert h.mock.exit_code and not h.mock.resident_paragraphs

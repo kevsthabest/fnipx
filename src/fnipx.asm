@@ -382,7 +382,7 @@ ret_set_cx:
 ; ---------------------------------------------------------------------------
 ; Function 0: open socket. DX = socket in high-low order (games pass
 ; socket numbers byte-swapped, the convention DOSBox also implements);
-; AL on entry = longevity, ignored — sockets live as long as the TSR.
+; Socket ownership follows the opening PSP until close or termination.
 ; Returns AL=0 and the assigned number in DX (same order), FFh if the
 ; socket is already open, FEh if the table is full. DX=0 asks for a
 ; dynamic socket, assigned from 4002h up.
@@ -405,6 +405,8 @@ do_open_socket:
         jb .dyn
         jmp .full
 .fixed:
+        cmp ax, 2
+        je .already
         call socket_in_use
         jc .already
 .have_number:
@@ -418,6 +420,10 @@ do_open_socket:
         jmp .full
 .store:
         mov [bx], ax
+        push ax
+        call current_psp
+        mov [socket_owner-socket_table+bx], ax
+        pop ax
         xchg ah, al               ; back to high-low order for DX
         call ret_set_dx
         xor al, al
@@ -477,6 +483,7 @@ do_close_socket:
         ret
 .found:
         mov word [bx], 0
+        mov word [socket_owner-socket_table+bx], 0
         mov ax, dx                ; ECB form is the big-endian original
         call cancel_listeners_for_socket
         dec byte [fnstack_busy]
@@ -610,6 +617,8 @@ do_listen:
         mov [listen_table+bx+2], es
         mov ax, [es:si+ECB_SOCKET]
         mov [listen_table+bx+4], ax
+        call current_psp
+        mov [listen_table+bx+6], ax
         inc word [listen_count]
         ; AL is the return value: 0 on success. Leaving the
         ; caller's AL standing is a contract violation — consumers
@@ -747,6 +756,11 @@ do_schedule_aes:
         mov [aes_table+di], si
         mov [aes_table+di+2], es
         mov [aes_table+di+4], ax
+        push bx
+        shl bx, 1
+        call current_psp
+        mov [aes_owner+bx], ax
+        pop bx
         ret
 .fire_now:
         mov byte [es:si+ECB_COMPLETION], 0
@@ -904,6 +918,10 @@ remove_aes_entry:
         mov [aes_table+di+2], ax
         mov ax, [aes_table+di+10]
         mov [aes_table+di+4], ax
+        mov di, bx
+        shl di, 1
+        mov ax, [aes_owner+di+2]
+        mov [aes_owner+di], ax
         inc bx
         jmp .loop
 .done:
@@ -927,6 +945,10 @@ do_send_packet:
         mov byte [es:si+ECB_INUSE], 0FFh  ; sending, as DOSBox marks it
         call gather_fragments     ; AX = total length, CF = too big
         jc .malformed
+        cmp ax, HDR_SIZE
+        jb .malformed
+        cmp word [es:si+ECB_SOCKET], 0200h
+        je .malformed
         mov bx, ax                ; BX = packet length
         mov [work_len], bx
         ; --- Patch the header (Appendices A.4/A.7) ---
@@ -975,14 +997,12 @@ do_send_packet:
         call udp_send_tx          ; AX = FNSTACK status
         cmp ax, 0
         jne .send_failed
-        ; --- Broadcast self-delivery: an ECB immediate address of
-        ; all FFh means DOSBox also delivers the packet locally. ---
-        mov es, [work_ecb_seg]
-        mov si, [work_ecb_off]
-        lea di, [si+ECB_IMMED]
-        mov cx, 6
+        ; Match the relay broadcast host, independent of next hop.
+        mov di, tx_buffer+HDR_DEST_NODE
+        mov cx, 4
+
 .chk_bcast:
-        cmp byte [es:di], 0FFh
+        cmp byte [di], 0FFh
         jne .complete
         inc di
         loop .chk_bcast
@@ -1048,6 +1068,7 @@ gather_fragments:
         mov ax, [bx+FRAG_PTR]
         mov bx, [bx+FRAG_PTR+2]   ; fragment segment
         add bp, dx
+        jc .big
         cmp bp, IPX_MAX_PACKET
         ja .big
         push ds
@@ -1483,6 +1504,89 @@ int2f_handler:
         mov di, ipx_entry_far
         iret
 
+old20 dd 0
+old21 dd 0
+psp_ptr dd 0
+socket_owner times MAX_SOCKETS dw 0
+aes_owner times MAX_AES dw 0
+
+        ; Read FreeDOS 2046's current PSP without calling DOS inside IPX.
+current_psp:
+        push es
+        push di
+        les di, [psp_ptr]
+        mov ax, [es:di]
+        pop di
+        pop es
+        ret
+
+exit21:
+        pushf
+        cmp ah, 4Ch
+        je .release
+        or ah, ah
+        jnz .chain
+.release:
+        call forget_process
+.chain:
+        popf
+        jmp far [cs:old21]
+exit20:
+        pushf
+        call forget_process
+        popf
+        jmp far [cs:old20]
+
+        ; Drop resident references only. Never touch a terminating game's buffers.
+forget_process:
+        cli
+        cld
+        pusha
+        push ds
+        push cs
+        pop ds
+        call current_psp
+        mov dx, ax
+        mov bx, MAX_SOCKETS*2
+.sockets:
+        sub bx, 2
+        cmp [socket_owner+bx], dx
+        jne .next
+        mov word [socket_table+bx], 0
+        mov word [socket_owner+bx], 0
+.next:
+        test bx, bx
+        jnz .sockets
+        mov bx, [listen_count]
+.listeners:
+        test bx, bx
+        jz .events
+        dec bx
+        mov di, bx
+        shl di, 3
+        cmp [listen_table+di+6], dx
+        jne .listeners
+        call remove_listen_entry
+        jmp .listeners
+.events:
+        mov bx, [aes_count]
+.scan:
+        test bx, bx
+        jz .done
+        dec bx
+        mov di, bx
+        shl di, 1
+        cmp [aes_owner+di], dx
+        jne .scan
+        push bx
+        call remove_aes_entry
+        pop bx
+        jmp .scan
+.done:
+        pop ds
+        popa
+        ret
+
 resident_end:                     ; everything above stays resident
 
 ; ---------------------------------------------------------------------------
@@ -1517,13 +1621,20 @@ install:
         je .ports_done
         call parse_number         ; server port
         jc .usage
+        test ax, ax
+        jz .usage
         mov [server_port], ax
         call skip_spaces
         cmp al, 13
         je .ports_done
         call parse_number         ; local port
         jc .usage
+        test ax, ax
+        jz .usage
         mov [local_port], ax
+        call skip_spaces
+        cmp al, 13
+        jne .usage
 .ports_done:
         ; --- Probe FNSTACK presence: query (AL=00h), then verify
         ; the returned signature, exactly as FNSTACK's own _start
@@ -1540,6 +1651,14 @@ install:
         cmp dx, 0100h             ; version 1.0
         jne .no_fnstack
         ; --- Register as consumer 1 (FNIPX) ---
+        push ds
+        mov ax, 5D06h
+        int 21h
+        mov [cs:psp_ptr+2], ds
+        pop ds
+        jc .usage
+        add si, 10h
+        mov [psp_ptr], si
         mov ax, (FN_AH << 8) | FN_REGISTER
         mov cx, 1
         int 2Fh
@@ -1617,6 +1736,20 @@ install:
         jmp .no_ack
 .registered_ok:
         ; --- Hook INT 7Ah and INT 2Fh ---
+        mov ax, 3521h
+        int 21h
+        mov [old21], bx
+        mov [old21+2], es
+        mov dx, exit21
+        mov ax, 2521h
+        int 21h
+        mov ax, 3520h
+        int 21h
+        mov [old20], bx
+        mov [old20+2], es
+        mov dx, exit20
+        mov ax, 2520h
+        int 21h
         mov ax, 352Fh
         int 21h
         mov [old_int2f], bx
@@ -1762,15 +1895,19 @@ parse_number:
         push dx
         mov dx, 10
         mul dx
+        test dx, dx
         pop dx
+        jnz .invalid
         xor bh, bh
         sub bl, '0'
         add ax, bx
+        jc .invalid
         inc si
         jmp .digit
 .done:
         cmp dx, 1
         je .ok
+        .invalid:
         stc
         ret
 .ok:
