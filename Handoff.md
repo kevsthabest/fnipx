@@ -230,6 +230,30 @@ DOSBox owns UDP 213.
   `C:\FNTEST` via AGENTD and hash-verified on the DynaBook —
   FNIPX.COM `eab3ba6c…`, FNTEST.COM `a65e8457…`. These overwrite
   the hw-findings-fix FNIPX.COM and the PUSHF-era FNTEST.COM.
+- **Hardware retest 2026-12-16 ~21:21: the hang is dead.**
+  IPXSETUP passed the vector line and reached LookForNodes —
+  "DOOM Network Play / Looking for 2 players... / Searching..."
+  on the DynaBook screen, Player 1 (itself) found. Player 2 was
+  not found, and IPXSETUP printed `SendPacket: 0xa1` once. The
+  0xa1 is a second AL-contract bug of the same family as the
+  listen one: `do_send_packet` never wrote the saved frame's AL
+  on any path, so a successful send returned IPXSETUP's own
+  leftover AL (the ECB completed 0 — the send itself worked, and
+  the printfs-and-continues search kept going). Fixed: AL is now
+  0 on success, FEh/FDh on the failure paths, matching the ECB
+  completion codes. New harness regression
+  (`test_send_returns_zero_al_like_ipxsetup_expects`) reproduces
+  the 0xa1 return against the pre-fix binary. Also probed: a
+  second IPXSETUP run in the same boot exited instantly — the
+  socket lifecycle is NOT the cause (harness test: open, close,
+  reopen all succeed), so that behaviour sits on IPXSETUP's side
+  of the line; a full-screen photo after such an exit is the
+  evidence that would name it. Rebuilt FNIPX.COM 5,553 bytes,
+  SHA-256 `49600fb8f58ddc6ee56f456daa2238eee17e068c0cc1e36353e56d708278484c`,
+  suite 21 green, restaged to `C:\FNTEST` hash-verified.
+  Still open: why Player 2 was not found — needs a run with both
+  ends confirmed searching simultaneously before the receive
+  path is indicted.
 
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 

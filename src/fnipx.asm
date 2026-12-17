@@ -644,6 +644,9 @@ do_send_packet:
 .malformed:
         mov al, 0FDh
 .finish_ecb:
+        ; AL already holds the failure code; it is both the ECB
+        ; completion code and the call return (see .complete).
+        call ret_set_al
         mov es, [work_ecb_seg]
         mov si, [work_ecb_off]
         mov [es:si+ECB_COMPLETION], al
@@ -651,6 +654,12 @@ do_send_packet:
         call call_esr
         ret
 .complete:
+        ; AL returns 0 on success, as DOSBox returns — consumers
+        ; (IPXSETUP is one) printf any non-zero AL as an error, so
+        ; leaving the caller's AL standing prints phantom errors
+        ; like "SendPacket: 0xa1" for a send that worked.
+        xor al, al
+        call ret_set_al
         mov es, [work_ecb_seg]
         mov si, [work_ecb_off]
         mov byte [es:si+ECB_COMPLETION], 0
