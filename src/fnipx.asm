@@ -238,11 +238,14 @@ ipx_dispatch:
         mov bp, sp
         push word [dispatch_bp]
         mov [dispatch_bp], bp
-        ; Any foreground IPX call is a service point for a queued
-        ; ping reply (the callback is not allowed to send).
+        ; Any foreground IPX call is first a service point for
+        ; the receive queue, a queued ping reply, and AES events
+        ; whose delay has elapsed — games poll and relinquish
+        ; constantly, so foreground service is what gives those
+        ; paths the game's own call rate instead of the BIOS
+        ; tick's.
+        call service_rx
         call service_ping
-        ; And for AES events whose delay has elapsed — games wait
-        ; on them from relinquish loops, which are dispatches too.
         call service_aes
         cmp bx, 0x0000
         je fn_open_socket
@@ -736,6 +739,55 @@ do_schedule_aes:
         mov byte [es:si+ECB_COMPLETION], 0
         mov byte [es:si+ECB_INUSE], 0
         call call_esr
+        ret
+
+; service_rx: drain queued packets from FNSTACK and deliver
+; them, bounded per call. The callback alone delivers at FNSTACK's
+; ~18 Hz tick cadence, but a game eats packets at its own rate —
+; DOOM wants 35 a second — and the stack's queue is only 2 deep,
+; so callback-only delivery starved DOOM on hardware (connected,
+; but crawling on both screens: lockstep makes the slow side the
+; frame rate). Games poll IPX constantly, so draining here tracks
+; the game's call rate; the callback still covers stretches where
+; the game makes no calls. Preserves the caller's registers —
+; it runs at dispatch entry, before the call itself.
+service_rx:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push es
+        push ds
+        cmp byte [fnstack_busy], 0
+        jne .done
+        mov cx, 4                 ; bounded work per call; the
+                                  ; counter rides the stack because
+                                  ; udp_recv_rx loads CX with the
+                                  ; FNSTACK handle for its own call
+.loop:
+        push cx
+        xor ax, ax                ; timeout 0 — never wait here
+        call udp_recv_rx          ; BX = length on success
+        pop cx
+        cmp ax, 0
+        jne .done                 ; queue empty (or an error)
+        push cx
+        mov si, rx_buffer
+        call deliver_packet
+        pop cx
+        dec cx
+        jnz .loop
+.done:
+        pop ds
+        pop es
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
         ret
 
 ; service_aes: fire every AES event whose due tick has arrived.

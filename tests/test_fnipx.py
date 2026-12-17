@@ -504,7 +504,6 @@ def test_callback_cannot_rewrite_an_inflight_request_block(installed):
     plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
     inbound = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
                          b"\0" * 4, PEER_NODE, GAME_SOCKET, b"LOOK?")
-    h.mock.inbound.append(inbound)
     packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
                         b"\0" * 4, OUR_NODE, GAME_SOCKET, b"PINGPONG")
     h.write_game(0x2000, packet)
@@ -529,6 +528,10 @@ def test_callback_cannot_rewrite_an_inflight_request_block(installed):
                    lin(SENTINEL_SEG, SENTINEL_OFF))
     assert h.stopped, "send never reached its FNSTACK call"
     h.stop_at = None
+    # The peer packet arrives only now, mid-send: queued any
+    # earlier, the send call's own dispatch-entry drain would
+    # (rightly) have delivered it before the send even started.
+    h.mock.inbound.append(inbound)
     block_before = bytes(h.uc.mem_read(lin(TSR_SEG, block_off), 24))
     saved = {reg: h.uc.reg_read(reg) for reg in (
         UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
@@ -569,7 +572,6 @@ def test_inbound_delivery_during_send_cannot_steal_the_send_ecb(installed):
     plain_call(h, entry, 0x0004, {UC_X86_REG_SI: listen_ecb})
     inbound = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
                          b"\0" * 4, PEER_NODE, GAME_SOCKET, b"LOOK?")
-    h.mock.inbound.append(inbound)
     header = ipx_header(b"\0" * 4, b"\xff" * 6, GAME_SOCKET,
                         b"\0" * 4, OUR_NODE, GAME_SOCKET, b"")
     h.write_game(0x2000, header)
@@ -597,6 +599,11 @@ def test_inbound_delivery_during_send_cannot_steal_the_send_ecb(installed):
                    lin(SENTINEL_SEG, SENTINEL_OFF))
     assert h.stopped, "send never reached the FNSTACK transmit call"
     h.stop_at = None
+    # The peer packet arrives only now, mid-send (queued earlier,
+    # the send call's dispatch-entry drain would have delivered
+    # it before the send started — the interleave under test is
+    # the callback landing in the transmit window).
+    h.mock.inbound.append(inbound)
     # The callback preserves registers on hardware; the harness's
     # fire_callback does not, so snapshot and restore around it.
     saved = {reg: h.uc.reg_read(reg) for reg in (
@@ -815,6 +822,43 @@ def test_pending_ping_reply_cannot_clobber_the_next_call(installed):
     assert data[28:30] == GAME_SOCKET_WIRE
     done = h.read_game(ecb, 36)
     assert done[8] == 0 and done[9] == 0
+
+
+def test_foreground_calls_pump_the_receive_queue(installed):
+    # DOOM eats 35 packets a second, but FNSTACK's callback
+    # cadence is the ~18 Hz BIOS tick — delivering only from the
+    # callback starves the game and overflows the stack's 2-deep
+    # queue (hardware: DOOM connected but crawled on both
+    # screens, 2026-12-16). Foreground IPX calls must therefore
+    # drain the queue too: DOOM polls constantly, so delivery
+    # tracks the game's own call rate. The drain is bounded per
+    # call so one call stays a bounded unit of work.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    for i in range(6):
+        ecb = h.make_ecb(0x1000 + 0x100 * i, GAME_SOCKET_WIRE,
+                         [(0x3000 + 0x100 * i, 512)])
+        plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
+    packets = []
+    for i in range(6):
+        p = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                       b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                       b"TIC%d" % i)
+        packets.append(p)
+        h.mock.inbound.append(p)
+    # No callback fired: one relinquish delivers a bounded batch
+    # of 4, in order; the next relinquish delivers the rest.
+    plain_call(h, entry, 0x000A, {})
+    assert len(h.mock.inbound) == 2
+    for i in range(4):
+        got = h.read_game(0x3000 + 0x100 * i, len(packets[i]))
+        assert got[30:] == b"TIC%d" % i
+    plain_call(h, entry, 0x000A, {})
+    assert len(h.mock.inbound) == 0
+    for i in range(4, 6):
+        got = h.read_game(0x3000 + 0x100 * i, len(packets[i]))
+        assert got[30:] == b"TIC%d" % i
 
 
 def test_socket_reopens_after_close(installed):

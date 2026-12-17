@@ -356,6 +356,48 @@ prompt (socket-reopen path verified clean in the harness). If
 it recurs, a full-screen photo showing any line above the
 prompt is the evidence that would name it.
 
+## Step 3 first light — DOOM connected (2026-12-16 23:45)
+
+DOOM launched and connected on both ends (DynaBook + DOSBox on
+the PC) with the AES build — **Step 3's connection milestone is
+met, and A.8 check 2 (broadcast discovery between the ends) is
+closed by the same session**: IPXSETUP's node search reached
+the other end through the relay and the game started. The
+combined S6CHECK /M reading with the AES build is still
+602 KiB (owner-measured after the session), so the §6 memory
+evidence stands unchanged.
+
+But it was, in the owner's words, holy-goodness laggy on BOTH
+screens. DOOM is lockstep, so one slow side sets both screens'
+frame rate; the slow side is the DynaBook's receive path.
+FNSTACK's callback cadence is the ~18 Hz BIOS tick and the
+stack's UDP queue is 2 deep, while DOOM eats 35 packets a
+second — callback-only delivery quantizes arrivals to ~55 ms
+steps and drops the overflow into DOOM's resend stalls. Raw
+Wi-Fi latency is a contributor, not the main term.
+
+Fix (same evening): foreground IPX calls now drain the queue
+too (service_rx at dispatch entry, bounded at 4 packets per
+call). DOOM polls constantly, so delivery tracks the game's
+own call rate; the callback still covers call-free stretches.
+The first cut of the drain carried its own bug — the loop
+counter lived in CX, which udp_recv_rx loads with the FNSTACK
+handle — caught by its own test before it reached hardware;
+the counter now rides the stack. One new test (foreground
+pumping, incl. the bound), failing on the AES build and
+passing now; the two mid-send interleave tests were
+re-sequenced so the peer packet arrives inside the transmit
+window rather than being drained at the send call's entry.
+Suite 33 green. FNIPX.COM 6,182 bytes, SHA-256
+`ad3de804053ee0a65072ec1ea7b31818c45d61b2566cb1efef69f351eb828457`.
+
+**Open: a fresh-boot freeze (2026-12-16 23:49).** From a fresh
+boot on the AES build, the device froze and had to be
+restarted. Where in the sequence it froze (FNIPX load,
+IPXSETUP search, in-game) and whether Ctrl-Alt-Del answered
+are not yet known — asked. Not enough to indict a component;
+the same build connected and played an hour earlier.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
