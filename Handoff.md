@@ -531,6 +531,46 @@ drains to zero), a send ECB that never completes (the send
 form of the 21:51 IPXSETUP lock), or a packet stranded where
 neither the callback nor the drain will ever fetch it.
 
+**The owner's answers (2026-12-17 00:28) sharpen it
+further.** The music was the **DynaBook's**. On the DOSBox
+side he could **exit the game normally** — that end was
+alive, stalled in lockstep waiting for a peer that had
+stopped answering. On the DynaBook: **blank screen,
+Ctrl-Alt-Del dead, music still playing**. That combination
+is the classic DOS signature of the *program* dying, not
+the machine: DOOM's timer-driven music ISR keeps sequencing
+the loaded song after the main program is gone (its vector
+was never restored), DOOM's hooked keyboard ISR keeps
+swallowing keys including CAD, and the display is left
+blanked. Reframed: **DOOM itself dies on the DynaBook
+minutes into netplay**, and the healthy peer stalls waiting
+for it. Luna re-read the three FNIPX hot paths against this
+(deliver_packet's fragment copy, do_listen, do_send_packet's
+gather): the copy is clamped per-fragment and by packet
+length, the gather refuses oversize packets — no overwrite
+of game memory found there. The dimension the harness
+structurally cannot model is that DOOM is a protected-mode
+DOS4GW program: every FNIPX interaction on hardware is
+reflected through the extender, including FNSTACK's timer
+callback into FNIPX's delivery — the only FNIPX code that
+runs in interrupt context.
+
+Diagnostic built for exactly that split (2026-12-17):
+**FNIPXNC.COM** — the same source assembled with
+`-DDIAG_NOCB`, which opens the UDP socket with a zero
+callback (the contract's synchronous mode), so packets move
+only on foreground receives and the INT 1Ch delivery path is
+never armed. 6,254 bytes, SHA-256
+`078dd1a00b4273f013183d29ce6dfe2e216da093992f580eefa500f5ab4ad7fc`;
+the default build is byte-unchanged (`b00afddf…`) and the
+suite stays 39 green. Reading the run: netplay survives on
+FNIPXNC → the wedge lives in the interrupt-context delivery
+path; DOOM still dies → the callback path is exonerated and
+the hunt moves to the foreground/extender seam or the
+environment. A second queued control: single-player DOOM on
+the same boot with FNSTACK+FNIPX resident but no session —
+if that dies too, packet logic is exonerated wholesale.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for

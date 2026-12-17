@@ -1533,8 +1533,23 @@ install:
         mov word [request_block+RQ_TIMEOUT], 0
         mov ax, [local_port]
         mov [request_block+RQ_LOCALPORT], ax
+%ifdef DIAG_NOCB
+        ; Diagnostic build (FNIPXNC.COM): no deferred callback —
+        ; the contract's callback field 0 selects synchronous
+        ; service, so packets move only when foreground code calls
+        ; receive (the dispatch drain and the installer's poll).
+        ; Built to isolate the freeze of 2026-12-16/17: if netplay
+        ; survives with the INT 1Ch callback path never armed, the
+        ; wedge lives in the interrupt-context delivery path (the
+        ; only FNIPX code that runs inside FNSTACK's timer hook,
+        ; reflected through the game's DOS extender); if it still
+        ; dies, the callback path is exonerated. Never the default.
+        mov word [request_block+RQ_CALLBACK], 0
+        mov word [request_block+RQ_CALLBACK+2], 0
+%else
         mov word [request_block+RQ_CALLBACK], fnstack_callback
         mov word [request_block+RQ_CALLBACK+2], cs
+%endif
         mov si, request_block
         mov bx, [fn_token]
         mov ax, (FN_AH << 8) | FN_UDP_OPEN
