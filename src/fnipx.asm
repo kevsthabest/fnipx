@@ -16,8 +16,8 @@
 ; shapes the receive path: anything that needs a send (the ping reply)
 ; is queued and flushed from foreground context instead.
 ;
-; Known first-build limits, recorded in Handoff.md: no AES scheduling
-; (functions 5/7), no SPX (SPEC section 5), and the send path's
+; Known first-build limits, recorded in Handoff.md: no SPX
+; (SPEC section 5), and the send path's
 ; staging buffers are not reentrant — an ESR that itself calls IPX
 ; send would clobber a packet in flight, so ESRs here follow the
 ; common game
@@ -53,6 +53,7 @@ FN_ERR_TIMEOUT  equ 0FF07h
 IPX_MAX_PACKET  equ 1424        ; Appendix A.1 (IPXBUFFERSIZE)
 MAX_SOCKETS     equ 16
 MAX_LISTEN      equ 16
+MAX_AES         equ 16
 
 DEFAULT_SERVER_PORT equ 213     ; Appendix A.1
 DEFAULT_LOCAL_PORT  equ 8025    ; 8024 is reserved in the FNSTACK contract
@@ -117,6 +118,9 @@ socket_table    times MAX_SOCKETS dw 0
 ; compares directly against a packet's dest socket), spare. ---
 listen_table    times MAX_LISTEN*4 dw 0
 listen_count    dw 0
+; AES table: {ECB offset, ECB segment, due BIOS tick} per entry.
+aes_table       times MAX_AES*3 dw 0
+aes_count       dw 0
 
 ; --- Packet staging. Two full-size buffers are the resident cost of
 ; never copying through the game's fragments more than once per hop. ---
@@ -237,6 +241,9 @@ ipx_dispatch:
         ; Any foreground IPX call is a service point for a queued
         ; ping reply (the callback is not allowed to send).
         call service_ping
+        ; And for AES events whose delay has elapsed — games wait
+        ; on them from relinquish loops, which are dispatches too.
+        call service_aes
         cmp bx, 0x0000
         je fn_open_socket
         cmp bx, 0x0001
@@ -247,8 +254,12 @@ ipx_dispatch:
         je fn_send_packet
         cmp bx, 0x0004
         je fn_listen
+        cmp bx, 0x0005
+        je fn_schedule_aes
         cmp bx, 0x0006
         je fn_cancel
+        cmp bx, 0x0007
+        je fn_schedule_aes
         cmp bx, 0x0008
         je fn_interval_marker
         cmp bx, 0x0009
@@ -283,6 +294,9 @@ fn_listen:
         jmp dispatch_out
 fn_cancel:
         call do_cancel
+        jmp dispatch_out
+fn_schedule_aes:
+        call do_schedule_aes
         jmp dispatch_out
 fn_interval_marker:
         push ds
@@ -607,9 +621,8 @@ do_listen:
 ; Function 6: cancel event. (BX=0005h/0007h are the AES schedule
 ; functions in the real table — DOSBox's dispatch is the proof —
 ; and an earlier FNIPX build cancelled on 5, which would have
-; destroyed a scheduled ECB and refused a real cancel. AES itself
-; is not implemented; 5 and 7 report FFh like any unimplemented
-; function.) ES:SI -> ECB. A posted listener is removed
+; destroyed a scheduled ECB and refused a real cancel.) ES:SI ->
+; ECB. A posted listener is removed
 ; and completed as cancelled, without an ESR call (the IPX contract
 ; for cancel). AL=0 on success, FFh if the ECB was not pending.
 ; ---------------------------------------------------------------------------
@@ -618,7 +631,7 @@ do_cancel:
         xor bx, bx
 .scan:
         cmp bx, [listen_count]
-        jae .notfound
+        jae .try_aes
         mov di, bx
         shl di, 1
         shl di, 1
@@ -638,10 +651,162 @@ do_cancel:
 .next:
         inc bx
         jmp .scan
+.try_aes:
+        ; DOSBox cancels across both its listen and AES lists.
+        xor bx, bx
+.ascan:
+        cmp bx, [aes_count]
+        jae .notfound
+        mov di, bx
+        add di, di
+        mov cx, di
+        add di, di
+        add di, cx                ; di = bx*6
+        cmp [aes_table+di], si
+        jne .anext
+        mov ax, es
+        cmp [aes_table+di+2], ax
+        jne .anext
+        mov byte [es:si+ECB_COMPLETION], 0FCh
+        mov byte [es:si+ECB_INUSE], 0
+        call remove_aes_entry
+        xor al, al
+        call ret_set_al
+        mov byte [fnstack_busy], 0
+        ret
+.anext:
+        inc bx
+        jmp .ascan
 .notfound:
         mov al, 0FFh
         call ret_set_al
         mov byte [fnstack_busy], 0
+        ret
+
+; ---------------------------------------------------------------------------
+; Functions 5 and 7: schedule IPX event / schedule special event
+; (AES). AX = delay in BIOS ticks; ES:SI -> ECB. The ECB sits
+; in-use FDh (DOSBox's AES-count flag) until the delay elapses,
+; then completes with 0 and its ESR runs, serviced from foreground
+; dispatch — the same place ping replies are flushed, because the
+; callback's contract forbids this class of work. Scheduling the
+; same ECB again replaces its due tick. If the table is somehow
+; full (16 concurrent events is far beyond period games), the ECB
+; completes immediately rather than never.
+; ---------------------------------------------------------------------------
+do_schedule_aes:
+        mov byte [es:si+ECB_INUSE], 0FDh
+        push ax                   ; delay
+        call read_bios_tick       ; AX = now
+        pop bx
+        add ax, bx                ; AX = due tick
+        xor bx, bx
+.scan:
+        cmp bx, [aes_count]
+        jae .append
+        mov di, bx
+        add di, di
+        mov cx, di
+        add di, di
+        add di, cx                ; di = bx*6
+        cmp [aes_table+di], si
+        jne .next
+        mov dx, es
+        cmp [aes_table+di+2], dx
+        je .store                 ; reschedule: replace the due tick
+.next:
+        inc bx
+        jmp .scan
+.append:
+        cmp word [aes_count], MAX_AES
+        jae .fire_now
+        mov bx, [aes_count]
+        mov di, bx
+        add di, di
+        mov cx, di
+        add di, di
+        add di, cx                ; di = bx*6
+        inc word [aes_count]
+.store:
+        mov [aes_table+di], si
+        mov [aes_table+di+2], es
+        mov [aes_table+di+4], ax
+        ret
+.fire_now:
+        mov byte [es:si+ECB_COMPLETION], 0
+        mov byte [es:si+ECB_INUSE], 0
+        call call_esr
+        ret
+
+; service_aes: fire every AES event whose due tick has arrived.
+; Runs at dispatch entry, so it preserves the caller's registers
+; wholesale — the call being dispatched has not run yet.
+service_aes:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push es
+.scan:
+        xor bx, bx
+.next_entry:
+        cmp bx, [aes_count]
+        jae .done
+        mov di, bx
+        add di, di
+        mov cx, di
+        add di, di
+        add di, cx                ; di = bx*6
+        call read_bios_tick       ; AX = now
+        sub ax, [aes_table+di+4]  ; signed: negative until due;
+        js .later                 ; the 16-bit wrap stays safe for
+                                  ; delays under ~30 minutes
+        mov si, [aes_table+di]
+        mov es, [aes_table+di+2]
+        call remove_aes_entry     ; BX = index; removed first, so
+                                  ; the ESR may reschedule the ECB
+        mov byte [es:si+ECB_COMPLETION], 0
+        mov byte [es:si+ECB_INUSE], 0
+        call call_esr
+        jmp .scan                 ; table shifted; restart
+.later:
+        inc bx
+        jmp .next_entry
+.done:
+        pop es
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        ret
+
+; remove_aes_entry: BX = index; later entries shift down.
+; Clobbers AX, CX, DI (BX ends past the last entry).
+remove_aes_entry:
+.loop:
+        mov ax, [aes_count]
+        dec ax
+        cmp bx, ax
+        jae .done
+        mov di, bx
+        add di, di
+        mov cx, di
+        add di, di
+        add di, cx                ; di = bx*6
+        mov ax, [aes_table+di+6]
+        mov [aes_table+di], ax
+        mov ax, [aes_table+di+8]
+        mov [aes_table+di+2], ax
+        mov ax, [aes_table+di+10]
+        mov [aes_table+di+4], ax
+        inc bx
+        jmp .loop
+.done:
+        dec word [aes_count]
         ret
 
 ; ---------------------------------------------------------------------------
@@ -987,6 +1152,13 @@ service_ping:
         cmp byte [registered], 0
         je .none
         mov byte [ping_pending], 0
+        ; This runs at dispatch entry, before the caller's own
+        ; function, so every register the caller brought is still
+        ; a live input (ES:SI is the ECB, AX is the AES delay) —
+        ; all of them are preserved, not just the ones used here.
+        push ax
+        push cx
+        push si
         push bx
         push di
         push es
@@ -1021,6 +1193,9 @@ service_ping:
         call udp_send_tx
         pop di
         pop bx
+        pop si
+        pop cx
+        pop ax
 .none:
         ret
 

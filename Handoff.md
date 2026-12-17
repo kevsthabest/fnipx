@@ -329,6 +329,26 @@ or another title proves the need, mirroring SPEC §5's SPX
 posture; if a title does, a small due-tick table serviced from
 foreground dispatch is the shape.
 
+**Amendment approved and implemented (2026-12-16, owner's
+ruling in chat).** AES is in, in exactly the proposed shape:
+functions 5/7 schedule into a 16-entry due-tick table, serviced
+at every foreground dispatch (alongside the ping flush);
+in-use FDh while pending, completion 0 + ESR on firing, and
+function 6 cancels AES events as well as listeners, as DOSBox
+does. Rescheduling the same ECB replaces its due tick. The
+same session found one more bug of the audit family:
+service_ping ran at dispatch entry without preserving SI, so
+a send issued while a ping reply was queued gathered its
+fragments from the FNSTACK request block instead of the game's
+ECB — it now preserves every register, as a dispatch-entry
+service must. Four new tests (AES fire/ESR, special-event +
+cancel, reschedule, ping-clobber), all failing on the pre-AES
+binary; suite 32 green. FNIPX.COM 6,129 bytes, SHA-256
+`6b2044e5d5db1b2ce2ba36a918fce1ad8fd7922eaee5c0e10928d9a92bf3e31b`.
+Note: the resident size grew (~0.5 KB of code + tables), so
+the SPEC §6 combined S6CHECK /M reading (602 KiB) should be
+refreshed with this build at the next hardware session.
+
 Still unexplained: the 21:21 second-run instant exit to the
 prompt (socket-reopen path verified clean in the harness). If
 it recurs, a full-screen photo showing any line above the

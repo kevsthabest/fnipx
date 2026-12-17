@@ -632,12 +632,23 @@ def test_cancel_lives_on_function_6_not_5(installed):
     plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
     ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 512)])
     plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
-    # BX=5 must NOT cancel it (AES is not implemented; AL=FFh is
-    # the honest refusal, and the listener stays posted).
-    out = plain_call(h, entry, 0x0005, {UC_X86_REG_SI: ecb})
-    assert out[UC_X86_REG_AX] & 0xFF == 0xFF
-    assert h.read_game(ecb, 36)[8] == 0xFE
-    # BX=6 cancels: completion FCh, in-use cleared, AL=0.
+    # BX=5 must NOT cancel it — it schedules an AES event on the
+    # ECB (far-future delay here), and the listen stays posted:
+    # a packet still completes it as a receive, not a cancel.
+    plain_call(h, entry, 0x0005,
+               {UC_X86_REG_AX: 10000, UC_X86_REG_SI: ecb})
+    assert h.read_game(ecb, 36)[9] != 0xFC
+    packet = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                        b"\0" * 4, PEER_NODE, GAME_SOCKET, b"STILL?")
+    h.mock.inbound.append(packet)
+    h.fire_callback()
+    assert h.read_game(0x3000, len(packet))[30:] == b"STILL?"
+    # BX=6 cancels: completion FCh, in-use cleared, AL=0. (A
+    # fresh ECB address: the first ECB still has that far-future
+    # AES event pending against its address, and cancelling
+    # THAT would also be a successful cancel.)
+    ecb = h.make_ecb(0x1400, GAME_SOCKET_WIRE, [(0x3000, 512)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
     out = plain_call(h, entry, 0x0006, {UC_X86_REG_SI: ecb})
     assert out[UC_X86_REG_AX] & 0xFF == 0
     done = h.read_game(ecb, 36)
@@ -707,6 +718,103 @@ def test_failed_send_returns_ff_in_al(installed):
     assert out[UC_X86_REG_AX] & 0xFF == 0xFF
     done = h.read_game(big, 36)
     assert done[8] == 0 and done[9] == 0xFD
+
+
+def _set_bios_tick(h, tick):
+    h.uc.mem_write(0x46C, struct.pack("<H", tick))
+
+
+def test_aes_schedule_fires_and_calls_esr(installed):
+    # BX=0005 schedules an IPX event: the ECB sits in-use FDh
+    # (DOSBox's AES-count flag) until the delay elapses, then
+    # completes with 0 and its ESR runs. Serviced from foreground
+    # dispatch — a relinquish is the wait loop's call.
+    h = installed
+    entry = far_entry(h)
+    h.write_game(0x0400, b"\x2e\xc6\x06\x00\x05\xaa\xcb")  # ESR stub
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 64)],
+                     esr_off=0x0400)
+    _set_bios_tick(h, 1000)
+    plain_call(h, entry, 0x0005,
+               {UC_X86_REG_AX: 10, UC_X86_REG_SI: ecb})
+    assert h.read_game(ecb, 36)[8] == 0xFD
+    plain_call(h, entry, 0x000A, {})          # too early
+    assert h.read_game(ecb, 36)[8] == 0xFD
+    _set_bios_tick(h, 1009)
+    plain_call(h, entry, 0x000A, {})
+    assert h.read_game(ecb, 36)[8] == 0xFD
+    _set_bios_tick(h, 1010)
+    plain_call(h, entry, 0x000A, {})
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+    assert h.read_game(0x0500, 1) == b"\xaa"   # ESR ran
+
+
+def test_aes_special_event_and_cancel(installed):
+    # BX=0007 is the same schedule for special events, and
+    # BX=0006 cancels a pending AES event (completion FCh) —
+    # DOSBox cancels across both its listen and AES lists.
+    h = installed
+    entry = far_entry(h)
+    h.write_game(0x0400, b"\x2e\xc6\x06\x00\x05\xaa\xcb")
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 64)],
+                     esr_off=0x0400)
+    _set_bios_tick(h, 2000)
+    plain_call(h, entry, 0x0007,
+               {UC_X86_REG_AX: 500, UC_X86_REG_SI: ecb})
+    assert h.read_game(ecb, 36)[8] == 0xFD
+    out = plain_call(h, entry, 0x0006, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0xFC
+    _set_bios_tick(h, 3000)                   # past the old due
+    plain_call(h, entry, 0x000A, {})
+    done = h.read_game(ecb, 36)               # never fires
+    assert done[9] == 0xFC
+    assert h.read_game(0x0500, 1) != b"\xaa"   # ESR never ran
+
+
+def test_aes_reschedule_replaces_the_due_tick(installed):
+    h = installed
+    entry = far_entry(h)
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 64)])
+    _set_bios_tick(h, 500)
+    plain_call(h, entry, 0x0005,
+               {UC_X86_REG_AX: 1000, UC_X86_REG_SI: ecb})
+    plain_call(h, entry, 0x0005,
+               {UC_X86_REG_AX: 0, UC_X86_REG_SI: ecb})
+    plain_call(h, entry, 0x000A, {})
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+
+
+def test_pending_ping_reply_cannot_clobber_the_next_call(installed):
+    # service_ping runs at dispatch entry, before the caller's
+    # own function — so it must preserve the call's inputs. It
+    # once left SI pointing at the FNSTACK request block, so a
+    # send issued right after a ping arrived gathered its
+    # "fragments" from the request block instead of the game's
+    # ECB. Queue a ping, then send, and require both datagrams
+    # to be exactly right.
+    h = installed
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ping = ipx_header(b"\0" * 4, b"\xff" * 6, 2,
+                      b"\0" * 4, PEER_NODE, 2, b"")
+    h.mock.inbound.append(ping)
+    h.fire_callback()                     # queues the ping reply
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"GAMEDATA")
+    h.write_game(0x2000, packet)
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x2000, len(packet))])
+    before = len(h.mock.sent)
+    plain_call(h, entry, 0x0003, {UC_X86_REG_SI: ecb})
+    assert len(h.mock.sent) == before + 2      # ping reply + game
+    _, _, data = h.mock.sent[-1]
+    assert data[30:] == b"GAMEDATA"
+    assert data[28:30] == GAME_SOCKET_WIRE
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0
 
 
 def test_socket_reopens_after_close(installed):
