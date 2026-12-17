@@ -563,7 +563,11 @@ only on foreground receives and the INT 1Ch delivery path is
 never armed. 6,254 bytes, SHA-256
 `078dd1a00b4273f013183d29ce6dfe2e216da093992f580eefa500f5ab4ad7fc`;
 the default build is byte-unchanged (`b00afddf…`) and the
-suite stays 39 green. Reading the run: netplay survives on
+suite stays 39 green. FNIPXNC.COM is staged alongside the
+normal build at C:\FNTEST\FNIPXNC.COM via AGENTD,
+hash-verified MATCH; a session uses it by loading
+`fnipxnc 192.168.2.148` instead of `fnipx …`. Reading the
+run: netplay survives on
 FNIPXNC → the wedge lives in the interrupt-context delivery
 path; DOOM still dies → the callback path is exonerated and
 the hunt moves to the foreground/extender seam or the
