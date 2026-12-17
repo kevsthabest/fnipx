@@ -203,6 +203,7 @@ DOSBox owns UDP 213.
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
 | 2026-12-16 | FNIPX seat | PLAN Step 3 — first light: two-player DOOM, DynaBook + DOSBox client on the live STARTSERVER | agent/fnipx/hw-findings-fix | in progress — prep done (below); first run hung in IPXSETUP, root cause found (below) |
 | 2026-12-16 | FNIPX seat | IPXSETUP hang fix — split the far-call entry (RETF) from the INT 7Ah entry (IRET); FNTEST and harness to the real plain-call convention | agent/fnipx/ipxsetup-frame-fix | built + emulator-verified (below); hardware retest owed |
+| 2026-12-17 | Luna (FNDRIVE seat) | Coordinated timeout-audit staging to DynaBook via AGENTD | agent/codex/timeout-audit | released |
 
 ## IPXSETUP hang fix (2026-12-16)
 
@@ -812,3 +813,23 @@ qualification. No diagnostic variant cleared for deployment.
 - FNIPX.COM 6617 B SHA256 21641dd3fc7e6f9145b066418ad23c0e6f6ca98f6cc89892baa361e217177a89
 - FNIPXNC.COM 6619 B SHA256 6fc14e472ca3126166955040d1a8c961a6592100460b98e49e61093660633e7a
 - FNIPXNP.COM 6624 B SHA256 980ed61ffa42acff0cc3687f082fee32450c4b7196bdd6655bc4293a657f39d1
+
+## 2026-12-17 - Luna (FNDRIVE seat) - timeout-audit build staged for hardware qualification
+
+At the owner's direction (FNDRIVE chat), the timeout-audit builds
+of all three repos were staged to the DynaBook via AGENTD. Pins
+verified firsthand: fnstack b80dea3, fndrive cf66782, fnipx
+ce72868, all on agent/codex/timeout-audit.
+
+Staged to C:\FNTEST, read back and hash-verified on the machine:
+FNIPX.COM 6,617 B SHA256 21641dd3fc7e6f9145b066418ad23c0e6f6ca98f6cc89892baa361e217177a89;
+FNIPXNC.COM 6,619 B SHA256 6fc14e472ca3126166955040d1a8c961a6592100460b98e49e61093660633e7a;
+FNIPXNP.COM 6,624 B SHA256 980ed61ffa42acff0cc3687f082fee32450c4b7196bdd6655bc4293a657f39d1.
+Previous builds preserved as FNIPX.BAK / FNIPXNC.BAK /
+FNIPXNP.BAK in the same folder. On LAZYDOG, DOSBox IPXNET
+STARTSERVER is running (UDP 213) and a Private/LocalSubnet
+inbound allow rule "FNIPX DOSBox UDP 213" was added.
+
+Staging only. Registration, combined-residency S6CHECK,
+multiplayer and the exit/relaunch cleanup checks (Stage C) wait
+for the owner's explicit go.
