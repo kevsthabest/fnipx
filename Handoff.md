@@ -316,6 +316,9 @@ pinned 59ea9c9) before the next hardware run. Found and fixed:
 Six new tests, all failing on the pre-audit binary and passing
 now; suite 28 green. FNIPX.COM 5,728 bytes, SHA-256
 `30934175eddaaf5387f7bcf6343a07976628a53e86a06afa7ddcead65ba00dfa`.
+Staged to the DynaBook at C:\FNTEST\FNIPX.COM via AGENTD the
+same evening, hash-verified MATCH; ready for the joint-search
+retest whenever the owner is.
 
 **Amendment proposed (needs the owner's ruling): AES.**
 Functions 5/7 (schedule IPX/special event) currently report
