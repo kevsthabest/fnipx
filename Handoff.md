@@ -512,6 +512,25 @@ audit's proposed next isolation is to disable FNSTACK's
 INT 1Ch hook temporarily and run on the foreground drain
 alone.
 
+**Fourth freeze — but the signature changed (2026-12-17
+00:26).** On the audit-fix build the session froze again,
+**but the music kept playing**. DOOM's music is sequenced
+from the timer interrupt, so on whichever machine that music
+was playing, the interrupt system and the music driver were
+still running — this freeze is a *starvation stall* (the
+game blocked in lockstep waiting for packets that stopped
+arriving), not the interrupts-dead CPU wedge the audit fixes
+targeted. Two readings, both live: the audit cured the wedge
+and unmasked a second, independent stall bug; or some
+earlier "CAD-dead" reports were this same stall seen from
+the other seat. Unconfirmed: which machine's music it was,
+and whether the DynaBook's own keyboard answered at all this
+time — asked. Stall-class suspects, none yet evidenced: a
+listen ECB lost without completion (DOOM's receive pool
+drains to zero), a send ECB that never completes (the send
+form of the 21:51 IPXSETUP lock), or a packet stranded where
+neither the callback nor the drain will ever fetch it.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
