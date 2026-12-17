@@ -200,6 +200,25 @@ DOSBox owns UDP 213.
   socket 0x869B.
 | 2026-12-16 | FNIPX seat | PLAN Step 2 — shim implementation against the FNSTACK API contract (draft PR #1, as-is) | agent/fnipx/step2-shim | in progress — first build + emulator tests done; guest run against the real FNSTACK PASSED 2026-12-16 (below); Step 1 live checks (A.8, real DOSBox peer) still owed |
 | 2026-12-16 | FNIPX seat | Hardware findings fix — Finding 1 (install-failure cleanup leak) + Finding 2 (registration wait budget on the real link), patch authored by Neon, reviewed and verified by this seat | agent/fnipx/hw-findings-fix | built + emulator-verified (below); hardware retest PASSED 2026-12-16 (below) |
+| 2026-12-16 | FNIPX seat | PLAN Step 3 — first light: two-player DOOM, DynaBook + DOSBox client on the live STARTSERVER | agent/fnipx/hw-findings-fix | in progress — prep done (below), game run is the owner's console work |
+
+## Step 3 prep (2026-12-16)
+
+The host PC had no DOOM extracted (eXoDOS carries only the
+launcher stub), and netplay needs identical WADs — so the
+DynaBook's own shareware build was pulled across via AGENTD GET
+into the DOSBox client's mount folder
+(`C:\Users\kevst\fnipx-dosbox\DOOM` on the host PC, seen as
+`C:\DOOM` inside DOSBox). All five files verified by SHA-256
+against the DynaBook originals in `C:\GAMES\DOOM`: DOOM.EXE
+(709,905 B, `b8020523…`), DOOM1.WAD (4,196,020 B, `1d7d43be…`),
+IPXSETUP.EXE (`1e5eeb2e…`), SETUP.EXE, DEFAULT.CFG. Both ends
+therefore run the same build by construction. The game run itself:
+fresh Option 6 boot (AGENTD stopped — it shares the packet
+driver), `fnbench`, `fnipx.com 192.168.2.148`,
+`cd \games\doom`, `ipxsetup -nodes 2`; in the DOSBox client
+window, `cd doom`, `ipxsetup -nodes 2`. IPXSETUP's node search is
+also A.8 check 2's broadcast traffic.
 
 ## Hardware findings fix (2026-12-16)
 
