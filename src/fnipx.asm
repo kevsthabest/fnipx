@@ -1507,6 +1507,31 @@ int2f_handler:
 old20 dd 0
 old21 dd 0
 psp_ptr dd 0
+%ifdef DIAG_NP2
+; --- NP2 NetISR pump stub state ---
+; The game's NetISR vector is chosen by IPXSETUP at runtime
+; (first free vector in 60h-66h) and installed WITHOUT any
+; INT 21h AH=25h call — verified against the shipped
+; IPXSETUP.EXE (hash in the Step 3 record), which contains
+; no AH=25h encoding at all. So the stub cannot be planted
+; by watching the install call. Instead the installer
+; snapshots the seven candidate vectors, and the INT 21h
+; hook below patches the vector at AH=4Bh (exec) time —
+; after IPXSETUP has installed its handler, before DOOM's
+; first NetISR call — by diffing the IVT against the
+; snapshot. An AH=25h set in range is also wrapped, in
+; case another loader installs the stub that way.
+np2_magic       dw 0324Eh       ; 'N2' signature for the
+                                ; installer's resident report
+old21_np2       dd 0            ; next INT 21h handler (the
+                                ; audit build's exit21)
+netisr_orig     dd 0            ; the game's NetISR, chained
+                                ; to after the pump
+np2_snapshot    times 7 dd 0    ; IVT[60h..66h] at install
+np2_hooked      db 0            ; vector patched flag
+np2_vector      db 0            ; vector that was patched
+np2_pump_count  dw 0            ; wrapper entries so far
+%endif
 socket_owner times MAX_SOCKETS dw 0
 aes_owner times MAX_AES dw 0
 
@@ -1536,6 +1561,121 @@ exit20:
         call forget_process
         popf
         jmp far [cs:old20]
+
+%ifdef DIAG_NP2
+; ---------------------------------------------------------------------------
+; NP2 INT 21h hook: sits in front of the audit build's
+; exit21 (which stays in the chain behind us and still sees
+; every call) and watches for the two moments the NetISR
+; vector can be captured. Everything else chains untouched.
+; ---------------------------------------------------------------------------
+int21_np2:
+        cmp ah, 25h
+        je .setvec
+        cmp ah, 4Bh
+        je .exec
+        jmp far [cs:old21_np2]
+.setvec:
+        cmp al, 60h
+        jb .chain
+        cmp al, 66h
+        ja .chain
+        cmp byte [cs:np2_hooked], 0
+        jne .chain
+        ; Substitute our wrapper for the handler being set:
+        ; record the caller's DS:DX, hand DOS our CS:DX.
+        push ds
+        push cs
+        pop ds
+        mov [netisr_orig], dx
+        pop word [netisr_orig+2]
+        mov [np2_vector], al
+        mov byte [np2_hooked], 1
+        mov dx, netisr_wrapper
+        push cs
+        pop ds
+.chain:
+        jmp far [cs:old21_np2]
+.exec:
+        cmp byte [cs:np2_hooked], 0
+        jne .chain
+        pushf
+        pusha
+        push ds
+        push es
+        push cs
+        pop ds
+        xor ax, ax
+        mov es, ax                ; ES -> IVT
+        mov cx, 7
+        mov si, np2_snapshot
+        mov di, 60h*4
+.scan:
+        mov ax, [es:di]
+        cmp ax, [si]
+        jne .differs
+        mov ax, [es:di+2]
+        cmp ax, [si+2]
+        jne .differs
+        add si, 4
+        add di, 4
+        loop .scan
+        jmp .exec_done
+.differs:
+        ; A changed vector in range: the NetISR IPXSETUP
+        ; just installed (a live segment is the proof this
+        ; is a handler, not a cleared entry). Patch it.
+        cmp word [es:di+2], 0
+        je .next
+        mov ax, [es:di]
+        mov [netisr_orig], ax
+        mov ax, [es:di+2]
+        mov [netisr_orig+2], ax
+        mov ax, di
+        shr ax, 1
+        shr ax, 1                 ; vector number = di/4
+        mov [np2_vector], al
+        cli
+        mov word [es:di], netisr_wrapper
+        mov word [es:di+2], cs
+        sti
+        mov byte [np2_hooked], 1
+        jmp .exec_done
+.next:
+        add si, 4
+        add di, 4
+        loop .scan
+.exec_done:
+        pop es
+        pop ds
+        popa
+        popf
+        jmp far [cs:old21_np2]
+
+; ---------------------------------------------------------------------------
+; The pump stub itself. Entered exactly as the game's
+; NetISR would be (software INT on the chosen vector, from
+; DOOM's DPMI-reflected call): service the receive queue
+; first, then run the game's handler as if nothing
+; happened. Its GetPacket polls ECB flags — on the
+; consoleplayer-1 path this entry is the only service
+; those ECBs ever get, because that wait loop calls no
+; IPX entry points at all.
+; ---------------------------------------------------------------------------
+netisr_wrapper:
+        pusha
+        push ds
+        push es
+        push cs
+        pop ds
+        inc word [np2_pump_count]
+        call service_rx           ; DIAG_PUMP: D7F2 poll,
+                                  ; then drain into ECBs
+        pop es
+        pop ds
+        popa
+        jmp far [cs:netisr_orig]
+%endif
 
         ; Drop resident references only. Never touch a terminating game's buffers.
 forget_process:
@@ -1607,8 +1747,83 @@ msg_open_fail   db 'FNIPX: FNSTACK UDP open failed.', 13, 10, '$'
 msg_send_fail   db 'FNIPX: registration send failed (ARP/peer/link error).', 13, 10, '$'
 msg_no_ack      db 'FNIPX: no registration reply from the IPXNET server.', 13, 10, '$'
 msg_installed   db 'FNIPX: registered with the IPXNET server.', 13, 10, '$'
+%ifdef DIAG_NP2
+msg_np2_report  db 'FNIPXNP2: already resident. NetISR vector: $'
+msg_np2_pumps   db '  pumps: $'
+msg_np2_crlf    db 13, 10, '$'
+msg_np2_none    db 'FNIPXNP2: already resident. NetISR was never wrapped.', 13, 10, '$'
+np2_rpt_vec     dw 0
+np2_rpt_cnt     dw 0
+%endif
 
 install:
+%ifdef DIAG_NP2
+        ; NP2 diagnostic only: if an NP2 build is already
+        ; resident, this run is a report, not an install.
+        ; Print which vector the stub landed on and how many
+        ; times it pumped — the run's self-verification that
+        ; the wrapper actually stood in the NetISR path. The
+        ; 'N2' signature guards against reading some other
+        ; build's image at these offsets.
+        mov ax, 7A00h
+        int 2Fh
+        cmp al, 0FFh
+        jne .np2_not_resident
+        cmp word [es:np2_magic], 0324Eh
+        jne .np2_not_resident
+        cmp byte [es:np2_hooked], 0
+        je .np2_report_none
+        mov al, [es:np2_vector]
+        xor ah, ah
+        mov [np2_rpt_vec], ax
+        mov ax, [es:np2_pump_count]
+        mov [np2_rpt_cnt], ax
+        mov dx, msg_np2_report
+        mov ah, 09h
+        int 21h
+        mov ax, [np2_rpt_vec]
+        call print_hex4
+        mov dx, msg_np2_pumps
+        mov ah, 09h
+        int 21h
+        mov ax, [np2_rpt_cnt]
+        call print_dec
+        mov dx, msg_np2_crlf
+        mov ah, 09h
+        int 21h
+        jmp .np2_report_exit
+.np2_report_none:
+        mov dx, msg_np2_none
+        mov ah, 09h
+        int 21h
+.np2_report_exit:
+        mov ax, 4C00h
+        int 21h
+.np2_not_resident:
+        ; Snapshot the NetISR candidate vectors before
+        ; anything else runs: the exec-time IVT diff in
+        ; int21_np2 is only meaningful against the state
+        ; this install saw.
+        push es
+        push di
+        push si
+        push cx
+        xor ax, ax
+        mov es, ax
+        mov di, 60h*4
+        mov si, np2_snapshot
+        mov cx, 14                ; 7 vectors x 2 words
+.np2_snap:
+        mov ax, [es:di]
+        mov [si], ax
+        add di, 2
+        add si, 2
+        loop .np2_snap
+        pop cx
+        pop si
+        pop di
+        pop es
+%endif
         ; --- Parse the command tail: server IPv4, optional ports ---
         mov si, 81h
         call skip_spaces
@@ -1743,6 +1958,18 @@ install:
         mov dx, exit21
         mov ax, 2521h
         int 21h
+%ifdef DIAG_NP2
+        ; NP2 steps in front of exit21 (see int21_np2):
+        ; exit21 remains the next handler in the chain and
+        ; still sees every call.
+        mov ax, 3521h
+        int 21h
+        mov [old21_np2], bx
+        mov [old21_np2+2], es
+        mov dx, int21_np2
+        mov ax, 2521h
+        int 21h
+%endif
         mov ax, 3520h
         int 21h
         mov [old20], bx
@@ -1843,6 +2070,56 @@ build_registration:
         mov word [tx_buffer+HDR_DEST_SOCKET], 0200h
         mov word [tx_buffer+HDR_SRC_SOCKET], 0200h
         ret
+
+%ifdef DIAG_NP2
+; print_dec: print AX as unsigned decimal (NP2 report only).
+print_dec:
+        push bx
+        push cx
+        push dx
+        mov bx, 10
+        xor cx, cx
+.div:
+        xor dx, dx
+        div bx
+        push dx
+        inc cx
+        test ax, ax
+        jnz .div
+.out:
+        pop dx
+        add dl, '0'
+        mov ah, 02h
+        int 21h
+        loop .out
+        pop dx
+        pop cx
+        pop bx
+        ret
+
+; print_hex4: print AX as four hex digits (NP2 report only).
+print_hex4:
+        push bx
+        push cx
+        mov bx, ax
+        mov cx, 4
+.digit:
+        rol bx, 4
+        mov al, bl
+        and al, 0Fh
+        add al, '0'
+        cmp al, '9'
+        jbe .emit
+        add al, 7
+.emit:
+        mov dl, al
+        mov ah, 02h
+        int 21h
+        loop .digit
+        pop cx
+        pop bx
+        ret
+%endif
 
 ; skip_spaces: SI -> command tail; returns AL = current char.
 skip_spaces:

@@ -848,3 +848,73 @@ it; the wrapper pumps service_rx (with the D7F2 poll)
 and then chains to DOOM's handler, so the
 consoleplayer-1 arbitration wait — which calls no IPX
 entry points — still gets its ECBs serviced.
+
+## FNIPXNP2 built (2026-12-18) — Proposal 2A ready to stage, with one correction
+
+Built on `agent/fnipx/np2-diagnostic` from the timeout-audit
+tip, NASM 2.16.03. The audit binaries rebuild
+**byte-identical** from the modified source (FNIPX.COM
+`21641dd3…`, FNIPXNC.COM `6fc14e47…`, FNIPXNP.COM
+`980ed61f…`) — every NP2 change is inside
+`%ifdef DIAG_NP2` plus byte-free build/test plumbing.
+
+**FNIPXNP2.COM: 7,189 bytes, SHA-256
+`2cc8f0f7edb405485ca6618be8579bf8a30ca1727be20ca41e70f6e5aa9d8f82`**
+(defines: DIAG_NOCB + DIAG_PUMP + DIAG_NP2 — callback
+disarmed, foreground pump armed, NetISR stub added.)
+
+**Correction to the proposal as relayed:** the stub is
+NOT planted by intercepting INT 21h AH=25h. This seat
+checked the shipped IPXSETUP.EXE firsthand (18,051 bytes,
+SHA-256 `1e5eeb2e…`, the exact binary both ends run): it
+contains **no AH=25h encoding anywhere** — five INT 21h
+sites total, all accounted for (exit, get-drive, etc.).
+LaunchDOOM installs the NetISR without DOS's set-vector
+call, so an AH=25h watch would never fire and NP2 would
+have silently repeated NP's starve. The build instead
+achieves the proposal's exact effect by a route that
+does not depend on the install mechanism:
+
+- The installer snapshots IVT[60h..66h] (the NetISR
+  candidate range; the vector is chosen at runtime —
+  0x61 in our boot, per the IPXSETUP diagnosis).
+- An INT 21h hook steps in front of the audit build's
+  exit21 (which stays in the chain and still sees every
+  call) and, at **AH=4Bh (exec)** — after IPXSETUP has
+  installed its handler, before DOOM's first NetISR
+  call — diffs the range against the snapshot, records
+  the changed vector's handler as the chain target, and
+  patches the IVT entry to the wrapper. An AH=25h set in
+  range is also wrapped by substitution, in case another
+  loader installs that way.
+- The wrapper (entered exactly as the NetISR would be):
+  counts the entry, calls service_rx (D7F2 poll + drain
+  into ECBs), restores everything, and jumps to the
+  game's handler — whose GetPacket then finds its ECBs
+  already completed. This is the service the
+  consoleplayer-1 arbitration loop never gets from any
+  IPX entry point, because it calls none.
+
+Self-verification: re-running FNIPXNP2.COM at a prompt
+after a session prints the wrapped vector and the pump
+count from the resident copy (signature-guarded), or
+reports that the NetISR was never wrapped.
+
+Tests: suite **48/48** (the audit 47 plus a wrapper test:
+a queued packet is delivered to the posted ECB by the
+pump, the chained stub runs after it, the counter reads
+1). Honest limit: the harness's interrupts are
+software-mocked, so the INT 21h interception itself is
+verified by inspection and by the resident counters on
+hardware, not by the suite; the wrapper body is
+harness-proven.
+
+Predictions for the hardware run (FNDRIVE seat stages and
+captures): NP2 connects and survives 15–20+ min → the
+INT 1Ch callback path is convicted by elimination. NP2
+hard-locks with the same signature → the callback is
+cleared and the hunt moves below it (2C is being built
+in parallel by the FNSTACK seat). If NP2 starves at
+arbitration like NP did, check the report first — vector
+"never wrapped" would mean the exec-time patch missed,
+a build fact, not a verdict on the hypothesis.

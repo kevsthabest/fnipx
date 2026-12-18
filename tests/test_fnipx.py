@@ -158,6 +158,13 @@ class MockDos:
             uc.reg_write(UC_X86_REG_DX, 0x0100)
             uc.reg_write(UC_X86_REG_SI, 1500)
             return
+        if ax == 0x7A00:                     # IPX presence probe:
+            # nothing is resident in the harness before install,
+            # so AL=00h. The diagnostic installers' already-
+            # resident reports branch on this answer, so it must
+            # be honest rather than asserted away.
+            uc.reg_write(UC_X86_REG_AX, 0)
+            return
         ah = uc.reg_read(UC_X86_REG_AH)
         assert ah == 0xD7, f"unmocked INT 2Fh AX={ax:#x}"
         al = uc.reg_read(UC_X86_REG_AL)
@@ -225,12 +232,17 @@ class MockDos:
             uc.mem_write(lin(data_ptr[1], data_ptr[0]), data)
             uc.mem_write(lin(ds, si + 18), struct.pack("<H", len(data)))
             uc.reg_write(UC_X86_REG_AX, 0)
+        elif al == 0xF2:                     # FNSTACK private
+            # poll (DIAG_PUMP builds only): the mock's receive
+            # reads the same queue a poll would promote into,
+            # so there is nothing to move — a no-op.
+            uc.reg_write(UC_X86_REG_AX, 0)
         else:
             raise AssertionError(f"unmocked FNSTACK function AL={al:#x}")
 
 
 class Harness:
-    def __init__(self):
+    def __init__(self, com=COM):
         self.uc = Uc(UC_ARCH_X86, UC_MODE_16)
         self.uc.mem_map(0, 2 * 1024 * 1024)
         self.mock = MockDos(self.uc)
@@ -242,8 +254,8 @@ class Harness:
         self.stop_at = None
         self.stopped = []
         self.uc.hook_add(UC_HOOK_CODE, self._code_hook)
-        com = COM.read_bytes()
-        self.uc.mem_write(lin(TSR_SEG, 0x100), com)
+        image = com.read_bytes()
+        self.uc.mem_write(lin(TSR_SEG, 0x100), image)
         # PSP command tail: " 192.168.2.10"
         tail = b" 192.168.2.10\r"
         self.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail) - 1]) + tail)
@@ -446,10 +458,12 @@ def test_send_returns_zero_al_like_ipxsetup_expects(installed):
     assert done[8] == 0 and done[9] == 0
 
 
-def _label_offset(name):
+def _label_offset(name, defines=()):
     """Segment-relative runtime offset of an asm label in the
     built FNIPX.COM, taken from a NASM listing (listing address +
-    the 100h .COM origin)."""
+    the 100h .COM origin). `defines` assembles the listing with
+    the same -D flags as a diagnostic variant build, for labels
+    that only exist under those defines."""
     import re
     import shutil
     import subprocess
@@ -459,11 +473,13 @@ def _label_offset(name):
     assert nasm, "nasm is required to locate labels"
     with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
         lst = tf.name
-    subprocess.run([nasm, "-f", "bin", "-o", os.devnull, "-l", lst,
+    subprocess.run([nasm, "-f", "bin",
+                    *[f"-D{d}" for d in defines],
+                    "-o", os.devnull, "-l", lst,
                     str(ROOT / "src" / "fnipx.asm")], check=True)
     lines = Path(lst).read_text(errors="replace").splitlines()
     define = re.compile(r"\b" + re.escape(name) +
-                        r"\s*(?::|times\b|dw\b|db\b|resb\b)")
+                        r"\s*(?::|times\b|dd\b|dw\b|db\b|resb\b)")
     for i, line in enumerate(lines):
         if define.search(line):
             m = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", line)
@@ -1295,3 +1311,49 @@ def test_bad_port_rejected(port):
     h.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail)-1])+tail)
     h.run_install()
     assert h.mock.exit_code and not h.mock.resident_paragraphs
+
+
+NP2_COM = ROOT / "FNIPXNP2.COM"
+NP2_DEFINES = ("DIAG_NOCB", "DIAG_PUMP", "DIAG_NP2")
+
+
+@pytest.fixture()
+def installed_np2():
+    h = Harness(NP2_COM)
+    h.run_install()
+    assert h.mock.exit_code is None, f"installer exited: {h.mock.printed}"
+    assert h.mock.resident_paragraphs is not None
+    return h
+
+
+def test_np2_wrapper_pumps_then_chains(installed_np2):
+    # The pump stub's body: on a NetISR entry it must service
+    # the receive queue into the game's ECBs BEFORE the game's
+    # own handler runs, because the handler's GetPacket only
+    # polls ECB flags. The harness cannot emulate the INT 21h
+    # interception itself (its interrupts are software-mocked),
+    # so this drives the wrapper directly with netisr_orig
+    # preset to a game stub; the interception is covered by
+    # the resident counters on hardware.
+    h = installed_np2
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb = h.make_ecb(0x1000, GAME_SOCKET_WIRE, [(0x3000, 64)])
+    plain_call(h, entry, 0x0004, {UC_X86_REG_SI: ecb})
+    pkt = ipx_header(b"\0" * 4, OUR_NODE, GAME_SOCKET,
+                     b"\0" * 4, PEER_NODE, GAME_SOCKET, b"DATA")
+    h.mock.inbound.append(pkt)
+    # Game NetISR stub: records that it ran, then RETFs.
+    h.write_game(0x0400, b"\xc6\x06\x00\x05\xbb\xcb")
+    orig = _label_offset("netisr_orig", defines=NP2_DEFINES)
+    h.uc.mem_write(lin(TSR_SEG, orig),
+                   struct.pack("<HH", 0x0400, GAME_SEG))
+    wrapper = _label_offset("netisr_wrapper", defines=NP2_DEFINES)
+    h.far_call(TSR_SEG, wrapper, {UC_X86_REG_DS: GAME_SEG},
+               retf=True)
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0      # pump completed it
+    assert h.read_game(0x0500, 1) == b"\xbb"  # handler ran after
+    cnt = _label_offset("np2_pump_count", defines=NP2_DEFINES)
+    assert struct.unpack(
+        "<H", h.uc.mem_read(lin(TSR_SEG, cnt), 2))[0] == 1
