@@ -678,6 +678,66 @@ the same signature → that whole path is exonerated and the
 foreground TX / ARP / INT 28h / stack-depth alternatives
 take over (Tests C and B queue behind it).
 
+## Freeze #5, with wire capture (2026-12-18, FNDRIVE Stage C)
+
+Reproduced during the FNDRIVE seat's Stage C coexistence
+run (owner at the machine; evidence relayed by that seat
+and cross-checked against the owner's console reports in
+its chat). Setup: fresh Option 6 boot; configured FNUBENCH
+(timeout-audit FNSTACK b80dea3) + promoted FNDRIVE.COM
+resident but **not** in the data path (DOOM ran from local
+C:\GAMES\DOOM); timeout-audit FNIPX.COM `21641dd3` — the
+**callback-armed** build, so this run does not bear on the
+A-fixed hypothesis either way.
+
+- **Registration control — PASSED, and a lesson.** The
+  first registration attempt failed with "No registration
+  reply"; the UDP-213 capture showed the single 30-byte
+  registration packet arriving at LAZYDOG (00:56:25.615,
+  192.168.2.60:8025 → 192.168.2.148:213) and DOSBox never
+  replying at all — the Dec-16 IPXNET server instance was
+  stale (both DOSBox processes later found exited). A fresh
+  server (pid 54564) answered immediately and FNIPX
+  registered. Single-shot registration cannot distinguish a
+  dead server from a client defect: check the server before
+  suspecting the client. Two registration failures must not
+  be conflated: in this Stage C session the
+  failed-then-passed attempt was the audit FNIPX.COM's.
+  Separately, on 2026-12-17 the audit **FNIPXNP.COM**
+  (`980ed61f` — this seat's A-fixed defines rebuilt with
+  Codex's timeout/safety-audit changes, staged over this
+  seat's `b0866471`, which survives on the machine as
+  FNIPXNP.BAK) failed to register on hardware, cause
+  unproven at the time. No capture exists of that attempt,
+  but the Stage C capture shifts the standing explanation
+  to the same stale server — same server, same single-shot
+  registration, and the plain audit build registered the
+  moment the server was fresh. Test A-fixed's netplay run
+  is still owed, against a verified-live server, and any
+  run must record which NP binary it used: the name on the
+  machine currently holds the audit build, not this seat's.
+- **Memory**: S6CHECK /M with FNUPPER + FNDRIVE + FNIPX
+  resident: **596 KiB** conventional free.
+- **The freeze**: DOOM connected, loaded, played briefly,
+  froze. Pktmon capture on LAZYDOG (deduped): session
+  traffic 01:02:24.124–01:04:47.567; the DynaBook's **last
+  packet at 01:03:51.788** (~88 s into the session), then
+  silence from the DynaBook while DOSBox kept sending
+  54-byte packets until the capture stopped ~56 s later.
+  Console: Esc on the laptop produced a **grid-pattern
+  screen**, CAD dead; DOSBox stayed responsive (Esc exited
+  cleanly). Same signature as run 5 (2026-12-17 00:26) —
+  the DynaBook side dies first and stops transmitting
+  entirely while the peer keeps sending, which fits the
+  "DOOM's foreground thread died" reading over a
+  receive-side stall. The grid-pattern response to Esc is
+  a new detail, recorded verbatim; interpretation open.
+  Capture file: `C:\Users\kevst\fndrive-hw\capture213.pcapng`
+  on LAZYDOG (2,012,408 bytes, last written 01:04:49;
+  verified present by this seat — the 01:02–01:04 session
+  is its tail; an earlier segment holds the failed
+  registration against the stale server).
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
