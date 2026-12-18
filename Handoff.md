@@ -833,3 +833,18 @@ inbound allow rule "FNIPX DOSBox UDP 213" was added.
 Staging only. Registration, combined-residency S6CHECK,
 multiplayer and the exit/relaunch cleanup checks (Stage C) wait
 for the owner's explicit go.
+
+## Claim — FNIPXNP2 diagnostic (2026-12-18)
+
+Seat: FNIPX (Luna). Branch: `agent/fnipx/np2-diagnostic`
+(based on `agent/codex/timeout-audit`). Step: build
+FNIPXNP2.COM per the owner's commission relayed by the
+FNDRIVE seat (owner's words, 2026-12-18 18:50 AST:
+"Commission both 2C and 2A (NP2)") — Neon's Proposal 2A:
+the true no-callback discriminator. Callback disarmed
+like NP, plus a NetISR pump stub: intercept INT 21h
+AH=25h so that when DOOM installs its NetISR, NP2 wraps
+it; the wrapper pumps service_rx (with the D7F2 poll)
+and then chains to DOOM's handler, so the
+consoleplayer-1 arbitration wait — which calls no IPX
+entry points — still gets its ECBs serviced.
