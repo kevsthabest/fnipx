@@ -845,3 +845,50 @@ Neon's Proposal 1 against H-TX-ERROR: standard build,
 callback armed, AL=0 on send failure, bounded FF0Ah
 retry in udp_send_tx, resident tx_fail counters with an
 installer-side reader.
+
+## FNIPXTX built (2026-12-18) — Proposal 1 ready to stage
+
+Built on `agent/fnipx/tx-diagnostic` from the timeout-audit
+tip, NASM 2.16.03 (the audit set's toolchain). The three
+audit binaries rebuild **byte-identical** from the modified
+source (FNIPX.COM `21641dd3…`, FNIPXNC.COM `6fc14e47…`,
+FNIPXNP.COM `980ed61f…`) — every change is inside
+`%ifdef DIAG_TX` plus one byte-free equate, so the control
+build is untouched at source and binary level.
+
+**FNIPXTX.COM: 6,866 bytes, SHA-256
+`ebc785db1b60ad1b5af5dfffb1cb1e7e587b353846b5cb712feaae32d1c2596b`**
+
+What the define changes, per the commission:
+- Standard build otherwise: INT 1Ch callback stays ARMED.
+- `do_send_packet`: on send failure the ECB completion
+  keeps FEh and in-use clears as usual, but the call
+  returns **AL=0** (best-effort semantics), so DOOM's
+  SendPacket never sees a fatal AL for a transient TX
+  error. Success path unchanged.
+- `udp_send_tx`: FF0Ah (CANT_SEND) gets a bounded
+  immediate retry — 3 extra attempts per send, no waiting
+  (safe in ESR/IF=0 context), inside the existing
+  error dispatch. FF06h/FF07h handling untouched.
+- Resident counters `tx_fail_count` / `last_tx_err`
+  (signature-guarded): re-running FNIPXTX.COM at the DOS
+  prompt after a run prints them from the resident copy
+  instead of installing. The report branch is
+  installer-only code, verified by inspection; its
+  fall-through (not resident → normal install) is
+  harness-proven.
+
+Tests: suite **49/49** (the audit 47 plus two new ones —
+FF0Ah×2 rides through in 3 attempts with the counter
+staying 0; persistent FF0Ah stops at exactly 4 attempts,
+returns AL=0, completes the ECB FEh, and records
+count=1 / last=FF0Ah; the mock gained an FF0Ah injection
+knob and an honest 7A00h "not installed" answer).
+
+Predictions for the hardware run (FNDRIVE seat stages and
+captures): survives 15–20+ min of netplay with the
+callback armed → H-TX-ERROR convicted and fixed, INT 1Ch
+cleared. Same freeze signature → H-TX-ERROR falsified;
+move to Neon's 2A/2C. After a surviving run, re-run
+FNIPXTX.COM at the prompt and note the counter values —
+they say whether the run actually rode through failures.

@@ -15,6 +15,7 @@ TARGETS = [
     (ROOT / "src" / "fnipx.asm", ROOT / "FNIPX.COM"),
     (ROOT / "src" / "fnipx.asm", ROOT / "FNIPXNC.COM"),
     (ROOT / "src" / "fnipx.asm", ROOT / "FNIPXNP.COM"),
+    (ROOT / "src" / "fnipx.asm", ROOT / "FNIPXTX.COM"),
     (ROOT / "guest" / "FNTEST.ASM", ROOT / "guest" / "FNTEST.COM"),
 ]
 
@@ -22,7 +23,8 @@ TARGETS = [
 def main() -> int:
     for src, out in TARGETS:
         flags = {"FNIPXNC.COM": ["-DDIAG_NOCB"],
-                 "FNIPXNP.COM": ["-DDIAG_NOCB", "-DDIAG_PUMP"]}.get(out.name, [])
+                 "FNIPXNP.COM": ["-DDIAG_NOCB", "-DDIAG_PUMP"],
+                 "FNIPXTX.COM": ["-DDIAG_TX"]}.get(out.name, [])
         result = subprocess.run(
             ["nasm", *flags, "-f", "bin", "-o", str(out), str(src)],
             capture_output=True, text=True,

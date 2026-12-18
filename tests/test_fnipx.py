@@ -85,6 +85,7 @@ class MockDos:
         self.open_error = 0
         self.send_wouldblock_count = 0
         self.send_timeout_count = 0
+        self.send_linkfail_count = 0
         self.recv_timeout_count = 0
         self.suppress_ack = False
         self.unregistered = False
@@ -158,6 +159,13 @@ class MockDos:
             uc.reg_write(UC_X86_REG_DX, 0x0100)
             uc.reg_write(UC_X86_REG_SI, 1500)
             return
+        if ax == 0x7A00:                     # IPX presence probe:
+            # nothing is resident in the harness before install,
+            # so AL=00h. The TX installer's already-resident
+            # report branches on this answer, so it must be
+            # honest rather than asserted away.
+            uc.reg_write(UC_X86_REG_AX, 0)
+            return
         ah = uc.reg_read(UC_X86_REG_AH)
         assert ah == 0xD7, f"unmocked INT 2Fh AX={ax:#x}"
         al = uc.reg_read(UC_X86_REG_AL)
@@ -198,6 +206,10 @@ class MockDos:
                 self.send_timeout_count -= 1
                 uc.reg_write(UC_X86_REG_AX, 0xFF07)
                 return
+            if self.send_linkfail_count > 0:
+                self.send_linkfail_count -= 1
+                uc.reg_write(UC_X86_REG_AX, 0xFF0A)
+                return
             length = struct.unpack_from("<H", blk, 16)[0]
             peer_port = struct.unpack_from("<H", blk, 6)[0]
             peer_ip = blk[8:12]
@@ -230,7 +242,7 @@ class MockDos:
 
 
 class Harness:
-    def __init__(self):
+    def __init__(self, com=COM):
         self.uc = Uc(UC_ARCH_X86, UC_MODE_16)
         self.uc.mem_map(0, 2 * 1024 * 1024)
         self.mock = MockDos(self.uc)
@@ -242,8 +254,8 @@ class Harness:
         self.stop_at = None
         self.stopped = []
         self.uc.hook_add(UC_HOOK_CODE, self._code_hook)
-        com = COM.read_bytes()
-        self.uc.mem_write(lin(TSR_SEG, 0x100), com)
+        image = com.read_bytes()
+        self.uc.mem_write(lin(TSR_SEG, 0x100), image)
         # PSP command tail: " 192.168.2.10"
         tail = b" 192.168.2.10\r"
         self.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail) - 1]) + tail)
@@ -446,10 +458,12 @@ def test_send_returns_zero_al_like_ipxsetup_expects(installed):
     assert done[8] == 0 and done[9] == 0
 
 
-def _label_offset(name):
+def _label_offset(name, defines=()):
     """Segment-relative runtime offset of an asm label in the
     built FNIPX.COM, taken from a NASM listing (listing address +
-    the 100h .COM origin)."""
+    the 100h .COM origin). `defines` assembles the listing with
+    the same -D flags as a diagnostic variant build, for labels
+    that only exist under those defines."""
     import re
     import shutil
     import subprocess
@@ -459,7 +473,9 @@ def _label_offset(name):
     assert nasm, "nasm is required to locate labels"
     with tempfile.NamedTemporaryFile(suffix=".lst", delete=False) as tf:
         lst = tf.name
-    subprocess.run([nasm, "-f", "bin", "-o", os.devnull, "-l", lst,
+    subprocess.run([nasm, "-f", "bin",
+                    *[f"-D{d}" for d in defines],
+                    "-o", os.devnull, "-l", lst,
                     str(ROOT / "src" / "fnipx.asm")], check=True)
     lines = Path(lst).read_text(errors="replace").splitlines()
     define = re.compile(r"\b" + re.escape(name) +
@@ -1295,3 +1311,69 @@ def test_bad_port_rejected(port):
     h.uc.mem_write(lin(TSR_SEG, 0x80), bytes([len(tail)-1])+tail)
     h.run_install()
     assert h.mock.exit_code and not h.mock.resident_paragraphs
+
+
+TX_COM = ROOT / "FNIPXTX.COM"
+
+
+@pytest.fixture()
+def installed_tx():
+    h = Harness(TX_COM)
+    h.run_install()
+    assert h.mock.exit_code is None, f"installer exited: {h.mock.printed}"
+    assert h.mock.resident_paragraphs is not None
+    return h
+
+
+def _tx_word(h, name):
+    off = _label_offset(name, defines=("DIAG_TX",))
+    return struct.unpack("<H", h.uc.mem_read(lin(TSR_SEG, off), 2))[0]
+
+
+def _game_send_ecb(h):
+    packet = ipx_header(b"\0" * 4, PEER_NODE, GAME_SOCKET,
+                        b"\0" * 4, OUR_NODE, GAME_SOCKET, b"")
+    h.write_game(0x2000, packet)
+    h.write_game(0x2200, b"PING")
+    return h.make_ecb(0x1000, GAME_SOCKET_WIRE,
+                      [(0x2000, len(packet)), (0x2200, 4)])
+
+
+def test_tx_linkfail_retries_ride_through(installed_tx):
+    # H-TX-ERROR diagnostic: CANT_SEND (FF0Ah) is retried a
+    # bounded number of times inside udp_send_tx, so a
+    # transient driver-busy never reaches the game at all —
+    # and a send that ultimately succeeds is not counted.
+    h = installed_tx
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb = _game_send_ecb(h)
+    h.mock.send_linkfail_count = 2
+    attempts = len(h.mock.send_timeouts_seen)
+    out = plain_call(h, entry, 0x0003, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    assert len(h.mock.send_timeouts_seen) == attempts + 3
+    assert len(h.mock.sent) == 2        # registration + this packet
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0
+    assert _tx_word(h, "tx_fail_count") == 0
+
+
+def test_tx_persistent_linkfail_hidden_from_game_and_counted(installed_tx):
+    # A send that still fails after the retries completes its
+    # ECB with FEh as usual, but the call itself returns AL=0 —
+    # the whole point of the TX build — and the failure lands
+    # in the resident counters the installer can report.
+    h = installed_tx
+    entry = far_entry(h)
+    plain_call(h, entry, 0x0000, {UC_X86_REG_DX: 0x9B86})
+    ecb = _game_send_ecb(h)
+    h.mock.send_linkfail_count = 100
+    attempts = len(h.mock.send_timeouts_seen)
+    out = plain_call(h, entry, 0x0003, {UC_X86_REG_SI: ecb})
+    assert out[UC_X86_REG_AX] & 0xFF == 0
+    assert len(h.mock.send_timeouts_seen) == attempts + 4
+    done = h.read_game(ecb, 36)
+    assert done[8] == 0 and done[9] == 0xFE
+    assert _tx_word(h, "tx_fail_count") == 1
+    assert _tx_word(h, "last_tx_err") == 0xFF0A

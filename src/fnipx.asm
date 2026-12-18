@@ -49,6 +49,7 @@ FN_UDP_SEND     equ 12h
 FN_UDP_RECV     equ 13h
 FN_ERR_WOULDBLOCK equ 0FF06h
 FN_ERR_TIMEOUT  equ 0FF07h
+FN_ERR_LINKFAIL equ 0FF0Ah
 
 IPX_MAX_PACKET  equ 1424        ; Appendix A.1 (IPXBUFFERSIZE)
 MAX_SOCKETS     equ 16
@@ -101,6 +102,21 @@ start:
 ; --- FNSTACK state ---
 fn_token        dw 0            ; consumer token from registration
 udp_handle      dw 0            ; the one UDP socket FNIPX owns
+%ifdef DIAG_TX
+; TX-diagnostic counters (FNIPXTX.COM only). The build hides
+; send failures from the game, so the failures are counted
+; here instead: a surviving run re-runs FNIPXTX at the prompt
+; and the installer prints these from the resident copy (see
+; install:), which is what turns "the game lived" into
+; evidence about how many failures it rode through.
+tx_magic        dw 05458h       ; 'TX' signature the installer
+                                ; checks before trusting the words
+                                ; below in a resident image
+tx_fail_count   dw 0            ; sends udp_send_tx gave up on
+last_tx_err     dw 0            ; FNSTACK error the last failed
+                                ; send ended on
+tx_ff0a_left    db 0            ; per-send CANT_SEND retry budget
+%endif
 server_ip       db 0,0,0,0      ; IPXNET server, network-order octets
 server_port     dw DEFAULT_SERVER_PORT
 local_port      dw DEFAULT_LOCAL_PORT
@@ -1013,6 +1029,13 @@ do_send_packet:
         dec byte [fnstack_busy]
         jmp .complete
 .send_failed:
+%ifdef DIAG_TX
+        mov [last_tx_err], ax     ; FNSTACK status that failed
+                                  ; the send, kept for the
+                                  ; installer's resident report
+        inc word [tx_fail_count]  ; count what this build is
+                                  ; about to hide from the game
+%endif
         mov al, 0FEh              ; undeliverable
         jmp .finish_ecb
 .malformed:
@@ -1022,7 +1045,21 @@ do_send_packet:
         ; values); the call itself returns FFh on any send
         ; failure, which is what DOSBox returns in AL.
         push ax
+%ifdef DIAG_TX
+        xor al, al                ; TX diagnostic: best-effort
+                                  ; semantics. A transient
+                                  ; transmit failure must not
+                                  ; reach the game as a fatal
+                                  ; AL — per the DOOM.EXE
+                                  ; disassembly its SendPacket
+                                  ; exit(1)s on any non-zero AL
+                                  ; from inside NetISR, which
+                                  ; is the freeze signature
+                                  ; under test. The ECB
+                                  ; completion keeps FEh/FDh.
+%else
         mov al, 0FFh
+%endif
         call ret_set_al
         pop ax
         mov es, [work_ecb_seg]
@@ -1357,6 +1394,10 @@ udp_send_tx:
         mov dx, ax
         mov word [request_block+RQ_TIMEOUT], 18  ; ~1 s slice per FNSTACK wait
         mov di, 200               ; safety iteration cap if BIOS ticks stop
+%ifdef DIAG_TX
+        mov byte [tx_ff0a_left], 3  ; this send's CANT_SEND
+                                  ; retry budget (.cant_send)
+%endif
         pushf
         pop ax
         test ah, 2                ; IF: with interrupts off the tick
@@ -1375,7 +1416,14 @@ udp_send_tx:
         cmp ax, FN_ERR_WOULDBLOCK
         je .wait_more
         cmp ax, FN_ERR_TIMEOUT
+%ifdef DIAG_TX
+        je .wait_more
+        cmp ax, FN_ERR_LINKFAIL
+        je .cant_send
+        jmp .done
+%else
         jne .done
+%endif
 .wait_more:
         cmp word [request_block+RQ_TIMEOUT], 0
         je .done                  ; IF=0 path: fail fast, never call INT 28h
@@ -1393,6 +1441,21 @@ udp_send_tx:
         pop dx
         dec byte [fnstack_busy]
         ret
+%ifdef DIAG_TX
+.cant_send:
+        ; CANT_SEND (FF0Ah): the packet driver's send slot is
+        ; momentarily busy, and FNSTACK gives a datagram no
+        ; retry of its own. The TX diagnostic retries
+        ; immediately, strictly bounded by tx_ff0a_left: the
+        ; slot drains on the driver's own timescale, and this
+        ; loop may run in ESR context (IF=0), where no waiting
+        ; of any kind is allowed — a few back-to-back attempts
+        ; are all that is safe there.
+        cmp byte [tx_ff0a_left], 0
+        je .done
+        dec byte [tx_ff0a_left]
+        jmp .retry
+%endif
 
 ; read_bios_tick: returns low 16 bits of BIOS tick counter (0040:006C) in AX.
 read_bios_tick:
@@ -1607,8 +1670,48 @@ msg_open_fail   db 'FNIPX: FNSTACK UDP open failed.', 13, 10, '$'
 msg_send_fail   db 'FNIPX: registration send failed (ARP/peer/link error).', 13, 10, '$'
 msg_no_ack      db 'FNIPX: no registration reply from the IPXNET server.', 13, 10, '$'
 msg_installed   db 'FNIPX: registered with the IPXNET server.', 13, 10, '$'
+%ifdef DIAG_TX
+msg_tx_report   db 'FNIPXTX: already resident. Send failures ridden through: $'
+msg_tx_lasterr  db '  last FNSTACK error: $'
+msg_tx_crlf     db 13, 10, '$'
+%endif
 
 install:
+%ifdef DIAG_TX
+        ; TX diagnostic only: if a TX build is already resident,
+        ; this run is a report, not an install. Print the
+        ; resident copy's send-failure counters and exit — they
+        ; are the run's evidence, saying how many transmit
+        ; failures the AL=0 semantics rode through (or that
+        ; there were none, which weakens the hypothesis even
+        ; when the game survives). The 'TX' signature guards
+        ; against reading some other build's image at these
+        ; offsets.
+        mov ax, 7A00h
+        int 2Fh
+        cmp al, 0FFh
+        jne .tx_not_resident
+        cmp word [es:tx_magic], 05458h
+        jne .tx_not_resident
+        mov ax, [es:tx_fail_count]
+        mov bx, [es:last_tx_err]
+        push bx
+        mov dx, msg_tx_report
+        mov ah, 09h
+        int 21h
+        call print_dec            ; AX = failure count
+        mov dx, msg_tx_lasterr
+        mov ah, 09h
+        int 21h
+        pop ax
+        call print_hex4           ; AX = last FNSTACK error
+        mov dx, msg_tx_crlf
+        mov ah, 09h
+        int 21h
+        mov ax, 4C00h
+        int 21h
+.tx_not_resident:
+%endif
         ; --- Parse the command tail: server IPv4, optional ports ---
         mov si, 81h
         call skip_spaces
@@ -1843,6 +1946,56 @@ build_registration:
         mov word [tx_buffer+HDR_DEST_SOCKET], 0200h
         mov word [tx_buffer+HDR_SRC_SOCKET], 0200h
         ret
+
+%ifdef DIAG_TX
+; print_dec: print AX as unsigned decimal (TX report only).
+print_dec:
+        push bx
+        push cx
+        push dx
+        mov bx, 10
+        xor cx, cx
+.div:
+        xor dx, dx
+        div bx
+        push dx
+        inc cx
+        test ax, ax
+        jnz .div
+.out:
+        pop dx
+        add dl, '0'
+        mov ah, 02h
+        int 21h
+        loop .out
+        pop dx
+        pop cx
+        pop bx
+        ret
+
+; print_hex4: print AX as four hex digits (TX report only).
+print_hex4:
+        push bx
+        push cx
+        mov bx, ax
+        mov cx, 4
+.digit:
+        rol bx, 4
+        mov al, bl
+        and al, 0Fh
+        add al, '0'
+        cmp al, '9'
+        jbe .emit
+        add al, 7
+.emit:
+        mov dl, al
+        mov ah, 02h
+        int 21h
+        loop .digit
+        pop cx
+        pop bx
+        ret
+%endif
 
 ; skip_spaces: SI -> command tail; returns AL = current char.
 skip_spaces:
