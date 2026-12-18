@@ -938,3 +938,46 @@ consoleplayer 0. Full record in the fndrive Handoff.
   shipped build (AL=FFh semantics) — survival there is
   what would let the diagnostic's AL=0 divergence be
   retired rather than shipped.
+
+## FNIPXTX + ARP-fix run (2026-12-18 ~18:43) — the hard freeze is a second bug
+
+Run by the owner under the FNDRIVE seat's setup: FNUBENCH
+`81a2f816` with the FNSTACK 0.4b ARP fix, FNIPXTX.COM
+`ebc785db…`, **original client.conf (DynaBook =
+consoleplayer 1)**, bidirectional capture. Full record in
+the fndrive Handoff.
+
+- Connected and played; at **~44 s** into the UDP flow the
+  DynaBook's transmissions stopped mid-tic — steady ~28 ms
+  cadence, normal sizes, no gaps, no wind-down — and the
+  machine **hard-locked**: glitchy Mode X screen, CAD
+  dead, power cycle. DOSBox kept sending 31.9 s into the
+  silence. The TX counter readout was lost with the lock
+  (it needs a clean exit to DOS; for lock runs the wire is
+  the evidence).
+- **The ARP starvation is gone**: zero DynaBook ARP
+  requests all session — the 0.4b traffic-refresh held.
+  And the lock arrived on a clean wire with **no TX-error
+  storm before it**.
+- **Correction to this seat's previous headline.**
+  "H-TX-ERROR convicted as the freeze mechanism" was
+  overstated. What the 17:49 run convicted is narrower and
+  still real: H-TX-ERROR is the mechanism by which a TX
+  starvation kills DOOM — 2,350 absorbed failures and a
+  clean exit, where the shipped semantics die on the
+  first. But this run falsifies H-TX-ERROR as the
+  *complete* explanation of the hard freeze: with AL=0 in
+  place and no storm on the wire, the machine locked
+  anyway, in steady state, mid-tic. **Two failure modes
+  were stacked**: the error-storm death (fixed at the
+  FNSTACK ARP layer, fatality absorbed by TX) and an
+  independent hard lock.
+- The hard lock now points where Neon's blind diagnosis
+  pointed first: the callback/tick path. Live suspect is
+  **2C** (FNSTACK seat: skip the STI in the INT 1Ch tick
+  while a tick service is already running); the other
+  discriminator is **2A** (NP2: the no-callback build with
+  a NetISR pump stub via INT 21h AH=25h interception —
+  this seat's build, if commissioned).
+- State: no FNIPX build requested; next commission is
+  the owner's call.
