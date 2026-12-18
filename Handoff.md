@@ -833,3 +833,15 @@ inbound allow rule "FNIPX DOSBox UDP 213" was added.
 Staging only. Registration, combined-residency S6CHECK,
 multiplayer and the exit/relaunch cleanup checks (Stage C) wait
 for the owner's explicit go.
+
+## Claim — FNIPXTX diagnostic (2026-12-18)
+
+Seat: FNIPX (Luna). Branch: `agent/fnipx/tx-diagnostic`
+(based on `agent/codex/timeout-audit`). Step: build
+FNIPXTX.COM per the owner's commission relayed by the
+FNDRIVE seat (owner's words, 2026-12-18 17:24 AST: "Both:
+commission FNIPXTX and set up the 2B probe now") —
+Neon's Proposal 1 against H-TX-ERROR: standard build,
+callback armed, AL=0 on send failure, bounded FF0Ah
+retry in udp_send_tx, resident tx_fail counters with an
+installer-side reader.
