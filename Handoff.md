@@ -790,6 +790,98 @@ server (pid 53648) + client, UDP-213 capture on LAZYDOG
   broken and the game is exonerated for this leg. Needs
   the owner's typed go for the guest stage.
 
+## Outside diagnosis #3 (2026-12-18) — H-TX-ERROR, a new primary suspect
+
+Neon's second audit (disassembly of IPXSETUP.EXE and
+DOOM.EXE plus a re-read of fnipx/fnstack source; relayed
+by the FNDRIVE seat, full text with the owner) corrects
+the record above and names a new primary suspect.
+
+**Correction, accepted:** "Listening for network start
+info" is DOOM.EXE's `D_ArbitrateNetStart`, not IPXSETUP —
+IPXSETUP's node search completed fine under NP (its last
+broadcast is the DynaBook's final packet, 17:01:50.060).
+As consoleplayer 1, DOOM's listener loop calls only
+CMD_GET → NetISR → GetPacket(), which polls ECB in-use
+flags in RAM and calls **zero** IPX entry points while
+waiting. No pump placement on any IPX entry point can
+unblock NP; the FNDRIVE seat's receive-side-pump
+suggestion is withdrawn, and the FNTEST-in-guest probe
+above is moot for this leg. (DOOM-side facts are Neon's
+disassembly findings, attributed; everything on the
+fnipx/fnstack side below was verified firsthand by this
+seat in the current sources.)
+
+**H-TX-ERROR — a failed send is fatal to DOOM.** Verified
+links in the chain:
+- `do_send_packet` returns **AL=FFh on ANY send failure**
+  (`.finish_ecb` forces it; the ECB completion keeps the
+  specific FEh/FDh). This was this seat's own contract-
+  audit change mirroring DOSBox's AL behaviour.
+- `udp_send_tx` retries **only** FF06h/FF07h. Any other
+  FNSTACK error returns immediately — including a single
+  FF0Ah.
+- FNSTACK returns FF0Ah for a UDP transmit that hits
+  ATHPKT CANT_SEND, with **no retry** (entry.S: the only
+  CANT_SEND retry guards the fixed TCP ACK frame; a failed
+  datagram transmit lands FF0Ah).
+- With IF=0 on entry, `udp_send_tx` makes exactly **one**
+  nonblocking attempt (timeout 0, no INT 28h) — so a send
+  issued at an ARP-expiry moment fails on the spot.
+  FNSTACK's ARP TTL is 540 ticks (~29.66 s, main.rs).
+- Neon's DOOM-side half: DOOM's SendPacket treats any
+  AL != 0 as fatal — `Error("SendPacket: 0x%x")` unhooks
+  NetISR, closes the socket, and exit(1)s **from inside
+  NetISR while protected-mode DOOM runs above it**, so no
+  I_Shutdown* ever runs. That reproduces the freeze
+  signature point for point: DMX music keeps playing
+  (timer handler untouched), CAD dead (keyboard hook never
+  restored), VGA stranded in Mode X (blank; grid pattern
+  on Esc), instant TX silence, DOSBox peer healthy.
+  Also flagged by Neon: DOOM never initializes
+  dpmiregs.flags for its simulated real-mode calls and
+  NetISR has no STI, so NetISR may run with IF=0 on every
+  DOOM IPX call — which would also skip this seat's
+  foreground services at the dispatch gate and make the
+  IF=0 single-attempt path the *normal* send path in game.
+
+**Timing corroboration (suggestive, not proof):** freeze
+#5's DynaBook transmission span was ~87.7 s; 3 × 29.66 s
+of ARP cycles is 88.98 s — the ARP clock starts when the
+neighbour is learned, not at session start, so exact
+alignment is not expected. The NP capture also shows a
+3.107 s gap across the first ARP boundary.
+
+**Capture correction:** the NP run's capture overwrote
+the freeze #5 raw capture on LAZYDOG (same filename; the
+FNDRIVE seat owns the mistake and has moved to
+timestamped, MAC-filtered captures). Freeze #5's evidence
+now stands on the recorded deduped analysis and
+timestamps, not the raw file.
+
+**Ranked proposals (Neon's; awaiting the owner's
+commission):**
+1. **FNIPXTX.COM** — the standard build (callback armed)
+   with send-failure semantics changed: `do_send_packet`
+   returns AL=0 on send failure (best-effort, Novell-style;
+   the ECB completion keeps the real code), a bounded
+   3–4× retry on FF0Ah inside `udp_send_tx`, and tx_fail
+   counters. Survives 15–20 min → H-TX-ERROR convicted
+   *and* fixed, INT 1Ch path cleared; same freeze →
+   H-TX-ERROR falsified. Note: AL=0-on-failure diverges
+   from DOSBox's audited behaviour by design — right for
+   the diagnostic; if it convicts, the shipped semantics
+   are the owner's call.
+2B. Zero-rebuild probe: point the DOSBox client's connect
+    at 192.168.2.148 so the DynaBook is consoleplayer 0
+    and rerun the existing audit NP — discriminates the
+    IF-on-NetISR-entry question.
+2A. NP2: a no-callback build whose pump is driven by a
+    NetISR stub via INT 21h AH=25h interception — the true
+    no-callback discriminator, if still needed.
+2C. FNSTACK seat: skip the STI in the INT 1Ch tick while
+    a tick service is already running.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
