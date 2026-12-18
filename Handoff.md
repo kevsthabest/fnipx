@@ -892,3 +892,49 @@ cleared. Same freeze signature → H-TX-ERROR falsified;
 move to Neon's 2A/2C. After a surviving run, re-run
 FNIPXTX.COM at the prompt and note the counter values —
 they say whether the run actually rode through failures.
+
+## FNIPXTX hardware run (2026-12-18 ~17:49) — H-TX-ERROR convicted
+
+Run by the owner under the FNDRIVE seat's setup: Option 6,
+FNUBENCH 576 B window build, FNIPXTX.COM `ebc785db…`;
+client.conf was still the 2B variant, so the DynaBook was
+consoleplayer 0. Full record in the fndrive Handoff.
+
+- FNIPXTX **connected, loaded the map, and the owner
+  walked a few steps** — then movement stalled. **No hard
+  freeze**: both ends exited cleanly. First netplay
+  session of the programme that ended without a wreck.
+- The counter readout did its job: **tx_fail_count =
+  2350, last_tx_err = FF06h**. The AL=0 semantics absorbed
+  2,350 failed sends; under the shipped semantics the
+  first one returns AL=FFh and DOOM's SendPacket exits
+  from NetISR — the freeze. Same error storm, no death:
+  **H-TX-ERROR is convicted as the freeze mechanism.**
+- What the storm was: DOSBox→DynaBook UDP flowed all
+  session (1,605 packets). ARP replies to the DynaBook
+  arrived at 29.9 s spacing twice (the 540-tick TTL), then
+  at ~1 Hz for ~58 s — the DynaBook re-resolving the peer
+  constantly while every send failed would-block. Working
+  hypothesis (FNDRIVE + FNSTACK seats): after ~2 TTL
+  cycles the neighbour entry stopped sticking, TX starved,
+  lockstep stalled. That root cause sits **one layer down,
+  in FNSTACK's ARP/send path** — tonight's run is the
+  freeze's cause with the fatality removed. No FNIPX
+  defect is implicated: FNIPX retried FF06h per contract
+  and reported honestly; no retry policy fixes a
+  neighbour that never sticks.
+- The INT 1Ch hypothesis is not formally cleared (the
+  run stalled at ~1–2 min, short of the 15–20 min play
+  the prediction asked for), but it is demoted: the
+  freeze now has a proven mechanism that fired 2,350
+  times in a single session.
+- Capture caveat (FNDRIVE seat owns): the MAC-filtered
+  capture caught only the LAZYDOG→DynaBook direction —
+  no direct wire view of DynaBook UDP this run; the
+  counter readout is the DynaBook-side evidence.
+- State: no new FNIPX build requested. The ball is with
+  FNSTACK diagnosis and the owner's call. If FNSTACK's
+  ARP handling is fixed, the natural re-test is the
+  shipped build (AL=FFh semantics) — survival there is
+  what would let the diagnostic's AL=0 divergence be
+  retired rather than shipped.
