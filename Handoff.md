@@ -738,6 +738,58 @@ A-fixed hypothesis either way.
   is its tail; an earlier segment holds the failed
   registration against the stale server).
 
+## Test A-fixed attempt (2026-12-18 17:01) — starved at the handshake
+
+Run by the owner under the FNDRIVE seat's setup, mirroring
+freeze #5: fresh Option 6 boot, FNUBENCH (**window-fix**
+FNSTACK build) + FNDRIVE resident, **audit FNIPXNP.COM
+`980ed61f`**, DOOM from local C:\GAMES\DOOM, fresh DOSBox
+server (pid 53648) + client, UDP-213 capture on LAZYDOG
+(the capture file now holds this run whole,
+17:01:14–17:03:39; 2,009,240 bytes, verified by this seat).
+
+- **NP registered cleanly** against the fresh server — the
+  second confirmation that the Dec-17 NP registration
+  failure was the stale server. That question is closed.
+- **The connect handshake then starved.** The DynaBook sat
+  at "Listening for network start info", DOSBox at "Sending
+  Network start info". Capture (deduped): the DynaBook sent
+  19 packets total, last at 17:01:50.060; DOSBox retransmitted
+  its 46-byte start-info packet 1,269 times (~57 ms apart)
+  and received **zero replies over ~110 s**. Esc cancelled
+  the DOSBox side cleanly; the DynaBook hung and needed a
+  power cycle.
+- **Reading (this seat, source-verified):** NP's machinery
+  is not implicated — the audit build's dispatch and pump
+  are structurally identical to this seat's (services at
+  every dispatch entry, gated on IF=1 and busy==0; the
+  D7F2 pump at the head of service_rx). But a no-callback
+  build delivers **only** when the foreground enters IPX
+  dispatch. Registration and IPXSETUP's node search both
+  completed under NP (those waits do call IPX), and the
+  stall sits exactly at DOOM's start-info wait — which,
+  on this evidence, does not drive dispatch: over ~110 s
+  of retransmissions it never once entered FNIPX, or its
+  listen ECB would have completed and it would have
+  replied. **The survival test therefore never reached
+  the game; this result neither convicts nor clears the
+  INT 1Ch hypothesis.** The FNDRIVE seat's framing agrees
+  (pump not driven during the listening wait); its
+  suggested remedy — pump from the receive-side entry
+  points — only helps if the wait loop calls them, which
+  this evidence says it effectively does not.
+- **Discriminator that still works:** FNTEST under NP in
+  the QEMU guest stage. FNTEST's waits are relinquish-
+  driven (fn 0Ah every pass), so it separates the two
+  remaining suspects: PASS → the pump+delivery path is
+  sound and the starve is specific to DOOM's start-wait
+  behaviour (a no-callback discriminator then cannot
+  cross DOOM's start phase on foreground service alone —
+  a design fact to solve, not a bug); FAIL → the pump
+  path itself (D7F2 seam / window-fix stack build) is
+  broken and the game is exonerated for this leg. Needs
+  the owner's typed go for the guest stage.
+
 ## Step 3 first run — IPXSETUP hang, root cause (2026-12-16)
 
 First light attempt: DOSBox-side IPXSETUP reached "searching for
