@@ -918,3 +918,35 @@ in parallel by the FNSTACK seat). If NP2 starves at
 arbitration like NP did, check the report first — vector
 "never wrapped" would mean the exec-time patch missed,
 a build fact, not a verdict on the hypothesis.
+
+## 2C run (2026-12-19 ~01:19) — falsified; NP2 is now the deciding test
+
+Run by the owner under the FNDRIVE seat's setup: FNSTACK
+2C build (INT 1Ch tick masked end-to-end) + FNIPXTX,
+consoleplayer 1, bidirectional capture. Full record in
+the fndrive Handoff.
+
+- Played at ~5 FPS start to finish, reached E1M2, then
+  **the same hard lock**. DOSBox sent 54.6 s into the
+  final silence.
+- The masked tick starved the stack itself: the DynaBook
+  sent only **120 UDP packets all session (~3.5/s, with
+  multi-second holes early)** against DOSBox's 1,404 —
+  and against 1,082 DynaBook packets in the 0.4b run.
+  FNSTACK's transmit supply rides the tick service the
+  mask suppressed. ARP stayed clean throughout.
+- **Verdict: 2C is falsified as the fix** — it wrecks TX
+  supply and does not prevent the lock. As mechanism
+  evidence it cuts against the tick-STI theory (the lock
+  came with the tick masked), but the session's regime
+  was too degraded to serve as a clean control for
+  anything beyond the fix itself.
+- **NP2 is now the deciding test, and it is clean**:
+  FNIPXNP2.COM `2cc8f0f7…` is already staged in
+  C:\FNTEST, hash-verified by the FNDRIVE seat. The run
+  protocol restores the 0.4b FNUBENCH first (from its
+  .BK backup), so NP2 varies only the callback against
+  the healthy stack. The post-session readout (wrapped
+  vector + pump count, by re-running FNIPXNP2 at the
+  prompt) is on the run card — it decides whether a
+  starve is a verdict or a missed patch.
