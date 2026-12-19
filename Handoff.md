@@ -1003,3 +1003,16 @@ DIAG_PUMP D7F2 call moved inside service_rx's drain loop (up to
 4 frames retired per NetISR entry instead of 1). Branch
 agent/fnipx/np2-fixes; verify = rebuild byte-identical to the
 bundle's FNIPXNP2.COM (sha256 288e387d...) + pytest.
+
+Result (2026-12-19): patch applied clean; pytest 48/48 with
+NASM 2.16.03 on PATH (the harness shells out to nasm for label
+lookup — without it 8 tests fail spuriously, base included).
+FNIPXNP2.COM rebuilt at 7,191 B. Hash note: the bundle's
+prebuilt is 288e387d...; the repo toolchain's build is
+1ae7c4a2... — the two differ in exactly 5 bytes, all
+`xchg ah, al` sites (source lines 393/427/474/603/946):
+NASM 2.16.03 encodes 86 C4, the bundle author's assembler
+emitted the equivalent 86 E0. Same instruction, same size;
+the base NP2 binary (2cc8f0f7...) reproduces byte-for-byte
+under 2.16.03, so this branch carries the repo toolchain's
+build. PR opened against agent/fnipx/np2-diagnostic.
