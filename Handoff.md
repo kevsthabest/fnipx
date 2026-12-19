@@ -994,3 +994,23 @@ FNDRIVE seat). Full record in the fndrive Handoff.
   timescale moved even though its nature did not.
 - State: no new build requested. Re-aiming is the
   seats' + owner's next conversation.
+
+## Claim — FNIPXD standalone gaming TSR (2026-12-19, FNDRIVE seat, owner's direct instruction)
+
+Landing the owner-supplied bundle's redesigned gaming IPX TSR:
+fnipxd/src/fnipxd.asm + fnipxd/tests/test_fnipxd.py on branch
+agent/fnipx/fnipxd-direct. Direct-to-INT-60h (ATHPKT)
+IPX-over-UDP/213, no FNSTACK, no INT 1Ch hook, no UMB
+trampoline, zero STI under IF=0, 8-slot conventional-RAM RX
+ring. Verify = NASM 2.16.03 rebuilds byte-identical to the
+bundle binaries (FNIPXD.COM 8de7eecd..., FNIPXDT.COM
+5c2b06fc...) + the bundled pytest suite.
+
+Result (2026-12-19): bundled suite 9/9 passed. Rebuilds are
+19,210 B, same as the bundle's, and differ from the bundle
+binaries in exactly 13 bytes — every one an `xchg ah, al`
+site (the source has exactly 13): NASM 2.16.03 encodes
+86 C4, the bundle author's assembler emitted the equivalent
+86 E0. Same instruction, same size; this branch carries the
+repo toolchain's builds (FNIPXD.COM 464a431d...,
+FNIPXDT.COM a6c28ab7...). PR against np2-diagnostic.
