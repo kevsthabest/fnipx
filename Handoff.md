@@ -994,3 +994,12 @@ FNDRIVE seat). Full record in the fndrive Handoff.
   timescale moved even though its nature did not.
 - State: no new build requested. Re-aiming is the
   seats' + owner's next conversation.
+
+## Claim — np2-fixes (2026-12-19, FNDRIVE seat, owner's direct instruction)
+
+Applying the owner-supplied bundle patch `fnipx-np2-fixes.patch`
+(base 46c882e): pushf/popf around netisr_wrapper, and the
+DIAG_PUMP D7F2 call moved inside service_rx's drain loop (up to
+4 frames retired per NetISR entry instead of 1). Branch
+agent/fnipx/np2-fixes; verify = rebuild byte-identical to the
+bundle's FNIPXNP2.COM (sha256 288e387d...) + pytest.
