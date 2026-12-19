@@ -950,3 +950,47 @@ the fndrive Handoff.
   vector + pump count, by re-running FNIPXNP2 at the
   prompt) is on the run card — it decides whether a
   starve is a verdict or a missed patch.
+
+## NP2 hardware run (2026-12-19 ~01:26-01:35) — the callback hypothesis is falsified
+
+Run by the owner under the FNDRIVE seat's setup: 0.4b
+FNUBENCH `81a2f816…` restored, FNIPXNP2.COM `2cc8f0f7…`,
+consoleplayer 1, bidirectional capture
+(`captures/filtered-012405.pcapng` + analysis with the
+FNDRIVE seat). Full record in the fndrive Handoff.
+
+- **The instrument worked.** NP2 connected as
+  consoleplayer 1 — the seat NP starved in — so the
+  exec-time NetISR patch fired and the pump ran through
+  arbitration and play. The build did exactly what it
+  was commissioned to do; its verdict is trustworthy.
+- Play: ~18 FPS at best, decaying steadily (~10 s per
+  360° early, ~12 s late), reached E1M2, **hard lock at
+  ~9 minutes** — by far the longest survival of the
+  programme. The readout was lost with the lock (it
+  needs a clean exit); the owner's photo shows a
+  coherent frozen E1M2 frame, HUD intact, no text-dump
+  garbage — the machine stopped clean between frames.
+- Wire: DB→LD 467 packets, LD→DB 795, late window
+  ~17–22 pkt/s — **not TX-starved** (contrast 2C's
+  120 packets at ~3.5/s). DynaBook transmissions end
+  abruptly mid-flow; DOSBox sent 16.2 s into the
+  silence. **ARP clean — fourth confirmation** the 0.4b
+  fix holds.
+- **Verdict, on the falsification branch written into
+  the commission: the callback hypothesis is falsified.**
+  The lock has now survived AL=0 send semantics, the
+  ARP fix, the 2C tick mask, and no callback at all.
+  What remains is the shared ground between every
+  locking build: FNSTACK's core step()/ring/ATHPKT
+  under sustained UDP load, **this seat's own foreground
+  dispatch/ECB machinery** (common to the standard build
+  and NP2 alike), and DOOM's DPMI/NetISR interaction
+  with the resident drivers.
+- One observation for the re-aim, recorded as an
+  observation only: NP2 both removed the callback and
+  produced the longest survival, with performance
+  decaying progressively before the lock — the failure's
+  timescale moved even though its nature did not.
+- State: no new build requested. Re-aiming is the
+  seats' + owner's next conversation.
