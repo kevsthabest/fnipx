@@ -994,3 +994,50 @@ FNDRIVE seat). Full record in the fndrive Handoff.
   timescale moved even though its nature did not.
 - State: no new build requested. Re-aiming is the
   seats' + owner's next conversation.
+
+## Arm A DOOM leg (2026-12-20 ~00:12) — hard lock #10; the foreground-STI hypothesis falls too
+
+Run by the owner under the FNDRIVE seat's setup:
+FNIPXNP2 (wifi-opt build — 8-frame drain + pushf/popf)
+on the 0.4d FNSTACK (wifi-opt FNUBENCH `0910672c…`)
+whose outer_sti boundary latch preserves the caller's
+IF across foreground FNSTACK calls exactly as the D4
+spec intended. Capture
+`capture-20261220-001026.pcapng` on LAZYDOG; full
+record in the fndrive Handoff.
+
+- Control: the same stack had, minutes earlier, mapped
+  a drive and completed hash-verified file legs
+  (download ~79 KB/s, upload ~20 KB/s, zero errors) —
+  the stack was healthy going in.
+- **Hard lock #10, classic signature.** Sparse connect
+  phase, then full-cadence flow (586 + 666 DynaBook
+  packets per 30 s, ~21 pkt/s); transmissions stop
+  mid-flow at **+78.8 s** with no wind-down (the last
+  bucket is the fullest); DOSBox overran 18.7 s into
+  the silence; max DynaBook inter-packet gap 3.19 s.
+- **Verdict: the foreground-STI-inside-NetISR
+  hypothesis is falsified in its disciplined form.**
+  The latch preserves IF correctly — emulator IF
+  regression red pre-fix, green post; hardware file
+  legs clean — and the lock came anyway. The exclusion
+  list is now five deep: FNIPX's fatal-error path
+  (H-TX-ERROR), ARP starvation, the 2C tick mask, the
+  callback (NP2), and foreground STI (0.4d).
+- Observation, recorded as such: on the identical
+  stack, sustained FNDRIVE file legs run clean while
+  DOOM's small-packet UDP lockstep cadence through the
+  IPX/NetISR path locks inside 80 s — the fatal pattern
+  looks tied to the interaction shape, not raw load.
+- Remaining shared layers, unchanged: FNSTACK core
+  step()/ring/ATHPKT under sustained UDP load, this
+  seat's foreground dispatch/ECB machinery, and DOOM's
+  DPMI interaction with the other Option 6 residents
+  (the audio stack has still never been cleanly
+  excluded). Neon's D1 — clean-boot netplay with
+  verified-clean residents — remains the biggest
+  untested discriminator on the FNSTACK path. Arm B's
+  FNIPXD remains the only gaming path that has never
+  locked (clean-boot run; not yet 15–20 min qualified).
+- State: no build requested. Re-aim is the owner's and
+  this seat's next conversation.
