@@ -1041,3 +1041,49 @@ record in the fndrive Handoff.
   locked (clean-boot run; not yet 15–20 min qualified).
 - State: no build requested. Re-aim is the owner's and
   this seat's next conversation.
+
+## Arm B soak (2026-12-20 22:13-22:26) — hard lock #11: the freeze is NOT FNSTACK-specific
+
+The owner's 20-minute FNIPXD qualification soak, run
+under the FNDRIVE seat's setup: clean Option 6 boot,
+FNIPXD (C:\ARM_B, bundle build) alone on ATHPKT — no
+FNSTACK, no FNDRIVED that boot; local address .202;
+fresh DOSBox peer, cycles 10000. Capture
+`capture-20261220-221239.pcapng` (3.45 GB, full
+session) on LAZYDOG; full record in the fndrive
+Handoff.
+
+- **Hard lock #11 at +747.5 s of wire time
+  (12 min 27 s) — the first FNIPXD lock, and the
+  20-minute qualification fails.** Wire: DB→LD
+  24,552 packets, LD→DB 14,932. After the connect
+  phase the flow held ~35 pkt/s for 23 straight 30 s
+  buckets — the steadiest, fastest cadence of the
+  whole programme, with **no decay** (contrast NP2's
+  pump-starvation slide) — then the DynaBook stopped
+  mid-flow at full rate and DOSBox overran 13.7 s
+  into the silence. Max DynaBook inter-packet gap
+  3.49 s. Counters unobtainable (power cycle).
+- **Consequence: the freeze is not FNSTACK-specific.**
+  FNIPXD shares no code above ATHPKT with FNSTACK —
+  its own UDP, its own ring, no INT 1Ch, no INT 2Fh
+  mux, no tick dependence — and it locked with the
+  identical terminal signature. FNIPXD's "never
+  locked" standing was a duration artifact of short
+  runs. By the same logic this substantially clears
+  this seat's FNIPX machinery as well: an independent
+  implementation sharing nothing above the packet
+  driver fails identically, so the FNIPX dispatch/ECB
+  layer drops off the prime-suspect list it was
+  honestly carried on.
+- **The suspect set collapses to what both
+  architectures share:** ATHPKT / the AR2413 card and
+  its IRQ path; DOOM's DPMI + NetISR machinery
+  itself; and the other Option 6 residents — the ALi
+  audio stack above all, present in every locked
+  session on both paths and never cleanly excluded.
+- Sharpest discriminator now available: **FNIPXD in
+  a bare boot** — ATHPKT + FNIPXD + DOOM only, no
+  Option 6 resident set, no AGENTD profile.
+- State: no build requested. Re-aim is the owner's
+  and this seat's next conversation.
