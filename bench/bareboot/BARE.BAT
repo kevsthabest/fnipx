@@ -3,18 +3,22 @@ REM BARE.BAT - bare-boot DOOM netplay soak setup (Lock #11 discriminator).
 REM Run from boot menu option 2 (ATH5K bench). This batch CDs to
 REM C:\BENCH1 itself. It loads ONLY the Wi-Fi floor - FRES, CARDBUS,
 REM ATH5K - and brings the packet driver up: v3's proven floor.
-REM v4 adds ONE resident under test: HDPMI32I.EXE -r (the exact
-REM C:\VSBTEST v3.24 build Option 6 uses), loaded after the floor,
-REM so DOOM's DOS/4GW runs under HDPMI32i instead of its VCPI host.
-REM Nothing else is added: no VSBHDA, QPIEMU, ALIASET, NECXWR,
-REM VBE, PMU, FNSTACK or AGENTD.
-REM v4 also carries the slave-PIC instrument: PICCHK reads port
-REM A1h bit 3 (the IRQ 11 mask) after HDPMI loads (read a) and
-REM after DOOM exits (read b). If IRQ 11 gets masked, ATH5K falls
-REM back to 18.2 Hz timer polling and a survived verdict is
-REM hollow - both readings land in BARE.LOG and on screen.
-REM Unlike v3, v4 launches DOOM itself (IPXSETUP from this batch)
-REM so the post-exit read (b) cannot be forgotten.
+REM v5 = v4 (bare floor + HDPMI32I) PLUS the Option 6 audio
+REM complex: ALIASET.JLM, QPIEMU.DLL, VSBHDA.EXE and the SC55
+REM bank, loaded as one block in Option 6's exact internal order
+REM (ALIASET, QPIEMU, HDPMI32I -r, BLASTER, VSBHDA, ALITRACE,
+REM /FLOAD bank, S6CHECK /A) with Option 6's own load gates.
+REM NECXWR, VBE, PMU, FNSTACK and AGENTD remain absent.
+REM HDPMI32i was genuinely cleared by v4 (PIC reads A1=85,
+REM IRQ11 UNMASKED at both ends). This run splits the audio
+REM complex from NECXWR.JLM, the last two suspects.
+REM The test is valid only with the ALi DMA engine streaming:
+REM DOOM runs with its Option 6 sound config - music and SFX ON.
+REM PICCHK reads stay: (a) after the FULL stack loads, before
+REM DOOM; (b) after DOOM exits. With VSBHDA holding the PM32
+REM INT 73h hook, the A1 state after the run is first-class
+REM evidence either way. FNIPXDT tx counter is indicative only
+REM under HDPMI (v4 finding) - the wire is truth.
 REM No arguments. No authorization gates: running it is the order.
 REM Bench law: on any STOP, preserve the screen, power off fully,
 REM and cold boot before any retry. Never run twice in one boot.
@@ -70,12 +74,46 @@ IF ERRORLEVEL 1 GOTO PKTFAIL
 ECHO ATHPKT OK >> C:\BENCH1\BARE.LOG
 ECHO Step 13: PWRCTL THROTTLE 0 - full speed for the game
 C:\PMU\PWRCTL.COM THROTTLE 0
-ECHO Step 14: HDPMI32I -r - the resident under test (VSBTEST v3.24)
-ECHO Its banner must report HDPMI32 now resident.
+ECHO Step 14: audio complex - enter C:\ALILIVE, Option 6 preflights
+CD \ALILIVE
+IF NOT EXIST ALIASET.JLM GOTO BADAUDIO
+IF NOT EXIST C:\VSBTEST\HDPMI32I.EXE GOTO BADAUDIO
+IF NOT EXIST VSBHDA.EXE GOTO BADAUDIO
+IF NOT EXIST ALITRACE.COM GOTO BADAUDIO
+IF NOT EXIST C:\SF2\SC55.SF2 GOTO BADAUDIO
+ECHO Step 15: JLOAD ALIASET.JLM, then QPIEMU.DLL (Option 6 order)
+C:\JLOAD.EXE ALIASET.JLM
+IF ERRORLEVEL 1 GOTO BADAUDIO
+C:\JLOAD.EXE QPIEMU.DLL
+IF ERRORLEVEL 1 GOTO BADAUDIO
+ECHO Step 16: HDPMI32I -r (after QPIEMU, as in Option 6) + BLASTER
 C:\VSBTEST\HDPMI32I.EXE -r
-ECHO HDPMI32I -r loaded >> C:\BENCH1\BARE.LOG
-ECHO Step 15: PICCHK read (a) - IRQ11 mask AFTER HDPMI, before DOOM
-ECHO PIC read (a) after HDPMI32I: >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 3 GOTO BADAUDIO
+SET BLASTER=A220 I5 D1 H5 T6 P330
+IF NOT "%BLASTER%"=="A220 I5 D1 H5 T6 P330" GOTO BADAUDIO
+ECHO Step 17: VSBHDA native audio - Option 6 flags line, verbatim
+IF EXIST S6ALI.LOG DEL S6ALI.LOG
+IF EXIST S6ALI.LOG GOTO BADAUDIO
+ECHO Starting native audio. If it hangs, power off. See C:\ALILIVE\S6ALI.LOG
+VSBHDA.EXE /FALITRACE /FALINATIVE /FALIMIDI /FALIVE /P330 /I5 /D1 /H5 /T6 /B2 /PS2048 /F48000 /OPL1 >S6ALI.LOG
+IF ERRORLEVEL 1 GOTO BADAUDIO
+IF NOT EXIST S6ALI.LOG GOTO BADAUDIO
+TYPE S6ALI.LOG
+C:\FREEDOS\BIN\GREP.EXE -F " moved=1 " S6ALI.LOG >NUL
+IF ERRORLEVEL 1 GOTO BADAUDIO
+ALITRACE.COM
+IF ERRORLEVEL 1 GOTO BADAUDIO
+ECHO Audio complex loaded >> C:\BENCH1\BARE.LOG
+ECHO Step 18: default bank SC55.SF2 + audio IRQ progress check
+ECHO Loading default SoundFont bank SC55.SF2...
+VSBHDA.EXE /FLOAD:C:\SF2\SC55.SF2
+ECHO Default bank step done. If it failed, the built-in bank stays active.
+C:\S6TOOLS\S6CHECK.COM /A
+IF ERRORLEVEL 1 GOTO BADAUDIO
+CD \BENCH1
+ECHO Audio complex resident, back in BENCH1 >> C:\BENCH1\BARE.LOG
+ECHO Step 19: PICCHK read (a) - IRQ11 mask AFTER the full stack, before DOOM
+ECHO PIC read (a) after full stack: >> C:\BENCH1\BARE.LOG
 PICCHK
 PICCHK >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO A1SETA
@@ -85,20 +123,20 @@ GOTO A1DONEA
 ECHO PIC read (a): IRQ11 MASKED before DOOM - a survives verdict would be hollow >> C:\BENCH1\BARE.LOG
 ECHO WARNING: IRQ11 is already MASKED before DOOM. Note it in the report.
 :A1DONEA
-ECHO Step 16: FNIPXDT - telemetry IPX TSR, .202 to LAZYDOG .148
+ECHO Step 20: FNIPXDT - telemetry IPX TSR, .202 to LAZYDOG .148
 ECHO The next line must read: FNIPXD: Direct IPX-over-UDP/213 TSR loaded.
 C:\ARM_B\FNIPXDT 192.168.2.202 192.168.2.148
 ECHO ===== BARE SETUP DONE ===== >> C:\BENCH1\BARE.LOG
 ECHO.
-ECHO Floor up, HDPMI32I + FNIPXDT resident - nothing else loaded.
-ECHO Step 17: DOOM - IPXSETUP launches the game from this batch, so
+ECHO Full stack up: floor + audio complex + FNIPXDT resident.
+ECHO Step 21: DOOM - IPXSETUP launches the game from this batch, so
 ECHO the post-exit PIC read (b) cannot be forgotten. Play 25-30 min.
 ECHO If it locks, photograph the top-left corner BEFORE powering off.
 CD \GAMES\DOOM
 IPXSETUP -nodes 2
 CD \BENCH1
 ECHO ===== DOOM EXITED ===== >> C:\BENCH1\BARE.LOG
-ECHO Step 18: PICCHK read (b) - IRQ11 mask AFTER DOOM exit
+ECHO Step 22: PICCHK read (b) - IRQ11 mask AFTER DOOM exit
 ECHO PIC read (b) after DOOM exit: >> C:\BENCH1\BARE.LOG
 PICCHK
 PICCHK >> C:\BENCH1\BARE.LOG
@@ -106,16 +144,22 @@ IF ERRORLEVEL 1 GOTO A1SETB
 ECHO PIC read (b): IRQ11 UNMASKED >> C:\BENCH1\BARE.LOG
 GOTO A1DONEB
 :A1SETB
-ECHO PIC read (b): IRQ11 MASKED - PM32 IRQ11 bypass proven >> C:\BENCH1\BARE.LOG
-ECHO NOTE: IRQ11 ended MASKED - ATH5K was on timer polling. See run card.
+ECHO PIC read (b): IRQ11 MASKED - mask state is first-class evidence >> C:\BENCH1\BARE.LOG
+ECHO NOTE: IRQ11 ended MASKED. Photograph this screen; see run card.
 :A1DONEB
-ECHO Step 19: FNIPXDT counters
+ECHO Step 23: FNIPXDT counters
 C:\ARM_B\FNIPXDT
 C:\ARM_B\FNIPXDT >> C:\BENCH1\BARE.LOG
-ECHO ===== BARE V4 RUN DONE ===== >> C:\BENCH1\BARE.LOG
+ECHO ===== BARE V5 RUN DONE ===== >> C:\BENCH1\BARE.LOG
 ECHO.
 ECHO Run over. Report: survival or lock time, BOTH PIC lines (BARE.LOG
-ECHO or the screen), and the FNIPXDT counter line.
+ECHO or the screen), the FNIPXDT counter line, and whether DOOM's
+ECHO music and SFX were audible (the test is void if they were not).
+GOTO END
+:BADAUDIO
+ECHO STOPPED: the audio complex failed a load gate. >> C:\BENCH1\BARE.LOG
+ECHO STOPPED: the audio complex failed a load gate - a load finding,
+ECHO not a soak verdict. Preserve the screen, power off fully.
 GOTO END
 :BADCHK
 ECHO STOPPED: Ferric core is resident - wrong boot profile. >> C:\BENCH1\BARE.LOG

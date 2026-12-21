@@ -1368,3 +1368,58 @@ VSBHDA+QPIEMU+ALIASET audio complex (prime) vs
 NECXWR.JLM. Natural next split (owner's call, not yet
 requested): bare + HDPMI + the audio complex, NECXWR
 still absent.
+
+## BARE.BAT v5 specced (2026-12-21, owner's ruling 12:20 via the FNDRIVE seat) — audio-complex split
+
+v5 = v4 verbatim (floor + PICCHK + FNIPXDT + wrapper)
+PLUS the Option 6 audio complex, NECXWR still absent.
+The complex's lines were extracted **verbatim from
+the live AUTOEXEC.BAT** (STANDALONE block, pulled
+2026-12-20, `b72f56aa…`), not reconstructed:
+
+- Block (BARE steps 14–18, placed at v4's HDPMI slot,
+  after the floor — the complex's INTERNAL order is
+  Option 6's exactly; only its position relative to
+  the floor differs, and the suspected interaction is
+  at play time, when both arrangements have identical
+  resident sets): CD \ALILIVE + existence preflights →
+  JLOAD ALIASET.JLM (gate) → JLOAD QPIEMU.DLL (gate) →
+  C:\VSBTEST\HDPMI32I.EXE -r (gate on ERRORLEVEL 3) →
+  SET BLASTER=A220 I5 D1 H5 T6 P330 + verify →
+  S6ALI.LOG freshness dance → **VSBHDA.EXE /FALITRACE
+  /FALINATIVE /FALIMIDI /FALIVE /P330 /I5 /D1 /H5 /T6
+  /B2 /PS2048 /F48000 /OPL1 >S6ALI.LOG** (gates, TYPE,
+  GREP " moved=1 " check) → ALITRACE.COM (gate) →
+  **VSBHDA.EXE /FLOAD:C:\SF2\SC55.SF2** →
+  C:\S6TOOLS\S6CHECK.COM /A (gate) → CD \BENCH1.
+  Gate conditions are Option 6's own; only the target
+  label differs (BARE's :BADAUDIO — S6FAIL/S6AERR do
+  not exist in BARE.BAT). A load-gate stop is a load
+  finding, not a soak verdict.
+- PICCHK: (a) step 19 after the FULL stack, (b) step
+  22 after exit. With VSBHDA holding the PM32 INT 73h
+  hook, the post-run A1 state is first-class evidence.
+- Validity condition on the run card: DOOM runs its
+  Option 6 sound config (C:\GAMES\DOOM's own
+  DEFAULT.CFG) — music/SFX ON and audible, else the
+  ALi DMA engine isn't streaming and the test is void.
+  The closing screen asks for the audibility report.
+- **Pins (all hashed live via AGENTD today)**:
+  ALIASET.JLM `f8beafc1…`, QPIEMU.DLL `005ed2b7…`,
+  VSBHDA.EXE `22b5185d…`, ALITRACE.COM `8569bafd…`
+  (all C:\ALILIVE), SC55.SF2 `e3420bfd…` (C:\SF2),
+  S6CHECK.COM `18e955b5…` (C:\S6TOOLS), JLOAD.EXE
+  `26b56ec4…`; HDPMI32I stands at v4's pin
+  (`5289ec1b…`, v3.24). All verify-only — the files
+  already live on the machine.
+- **BARE.BAT v5: 8,652 B, CRLF, `7f640978…`** (to be
+  re-pinned at commit if the wording fix moved it —
+  see the commit). Zero trailing spaces; git pull is
+  the only transfer channel.
+- Decision tree: locks → audio complex convicted
+  (HDPMI present but cleared, NECXWR absent);
+  survives clean → complex cleared, NECXWR convicted
+  by elimination, confirmation run (add NECXWR) is
+  the final step; survives with materially worse
+  hitch clusters than v4's → graded evidence toward
+  the complex, read with PICCHK (b) + corner pixels.
