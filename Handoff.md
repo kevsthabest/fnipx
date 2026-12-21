@@ -1955,3 +1955,31 @@ polling-only as the 1-line proof), (i) mandatory
 regardless, (ii) with the SETIF jitter caution.
 **The v5.4 run cleared neither Fault #1 nor
 NECXWR**; the post-fix 25–30 min soak decides both.
+
+## Question 2 closed from source (2026-12-21 16:37, Neon delta review via the FNDRIVE seat, claims verified there at d141496)
+
+Both sub-paths left open in the 3c92cf1 ruling are
+**refuted from upstream source**:
+- The file-offset 0x14C00 block this seat
+  disassembled is STACKISR.ASM:85-92 — the /CF4
+  CF_MASKPIT master-PIC PIT restore (port 21h only,
+  inactive unless /CF4, a flag no run here passes).
+  It is not a VIRQ mask-restore path.
+- The MAIN.C install order (:544 VPIC_Init → :591
+  SNDISR_Init → :597 traps armed → :607
+  PIC_UnmaskIRQ → :608 AU_start) only reads A1 and
+  clears bit 3, with hook + strip armed BEFORE
+  unmask and DMA start — there is no window for an
+  unhooked IRQ 11 to reach the BIOS stub, and
+  **nobody writes a physical A1 mask at install**.
+
+Question 2 is therefore closed completely: the
+physical PIC was unmasked throughout every audio
+run, and the only A1 state PICCHK ever reported
+post-VSBHDA was the VPIC shadow. Interleaved V86
+PICCHK is confirmed useless post-VSBHDA — no boot
+will be spent on it (the stepped-PICCHK diagnostic
+this seat contemplated at 16:17 was never specced,
+and now never will be); the Ring-0 A1 read stands
+as the verification instrument, as the corrected
+batches (c316364) already record.
