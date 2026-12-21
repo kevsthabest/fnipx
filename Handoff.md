@@ -1744,3 +1744,71 @@ can be specced then.
    falsely voided a clean run. Both headers also drop
    the retracted tx-defect note for the modulo-65536
    reading.
+
+## v5.4 verdict + BAREPM0 void + vehicle ruling (2026-12-21 16:15, FNDRIVE seat's run reports; ruling by this seat)
+
+**v5.4 (full flags, audio-before-floor): the order
+fix works for the load, and the audio complex is
+convicted of the in-play strangle.** Audio registered
+on the quiet machine, MIDI played, floor connected
+after. In play the machine degraded progressively
+instead of locking: MIDI starved to silence,
+framerate sub-1 FPS, owner exited DOOM cleanly
+through the wrapper. Counters: rx=14126 tx=10277
+**rx_drops=5532 (28%; healthy is 0.4%)**
+tx_retries=0 tx_fails=0 netisr=24752. **PICCHK (b):
+A1=8D — IRQ11 MASKED at exit** (the v4 no-audio run
+read 85h at both ends; read (a) is in BARE.LOG, pull
+pending an Option 6 boot). Reading: with the complex
+resident, IRQ 11 ends up masked at the slave PIC;
+ATH5K — sharing IRQ 11 — falls back to its 18.2 Hz
+timer polling, deliveries collapse, the ring drops
+28%, lockstep starves. That is the Fault #2/#3
+family's fingerprint (the IVT 0x73 reflection /
+VPIC mask mechanism the v4 spec documented),
+measured on the machine. In the bare environment it
+degraded rather than wedged; wire census of the
+decay is with the FNDRIVE seat.
+
+**BAREPM0: VOID as a discriminator.** VSBHDA died at
+LOAD with HDPMI Exception 0D under /PM0 — not the
+verb-5 refusal, a GPF. S6ALI.LOG's first line is new
+to the record: "ALIFONT: /FALIVE needs hardware MIDI,
+RM+PM base 220h, no /FSALT", followed by the
+exception dump (EIP=00126620, bytes FF 1D … = an
+indirect call through a pointer slot).
+
+**Ruling on the vehicle (this seat, as asked):**
+- *Where /PM0 died:* inside the main invocation's
+  ALIFONT init — not at any /FALINATIVE admission
+  stage (no fail= line, no refusal text in the log)
+  and not in the /FLOAD step (never reached; the
+  crash precedes it). The ALIFONT string family in
+  the pinned binary is the bank-loader's vocabulary,
+  and its requirement is the tell: it demands
+  "RM+PM base 220h", and /PM0 by construction
+  degrades the PM side. So the seat's option (b),
+  refined: an ALIFONT-under-/PM0 interaction in the
+  main load. Not (a): the /FALINATIVE path never got
+  to speak. The indirect-call fault is consistent
+  with an entry the skipped PM install would have
+  filled (inference, labelled).
+- */PM0 as specced is retired.* Not merely
+  unreliable — structurally self-defeating for this
+  stack: the flag removes support another armed
+  component (/FALIVE's ALIFONT) requires. Do not
+  re-run it.
+- *No replacement batch is specced now,* because
+  v5.4 answered the separation from the other side:
+  PICCHK (b)=8D convicts the Fault #2/#3 mask family
+  on direct machine evidence, which is what /PM0
+  existed to separate. The ladder's next rung is
+  the audit's three fixes (mask CLIENT_EFLAGS.IF in
+  _net_drain_upcalls; SETIF=0 / mask IF before EOI;
+  IVT 0x73 bridge or ATH5K polling-only), then a
+  full-flags v5.4 re-run as verification. If the
+  strangle persists with the mask fixed, Fault #1
+  becomes prime and the vehicle then is /PM0 minus
+  /FALIVE (dropping the flag whose requirements
+  /PM0 cannot meet) — specced at that point, against
+  the fixed stack, not parked now.
