@@ -1322,3 +1322,49 @@ HDPMI32i from the other two.
   audio complex vs NECXWR); survives + bit 3 SET at
   read (b) → the PM32 IRQ 11 bypass is proven, HDPMI32i
   NOT cleared, the masking itself becomes the mechanism.
+
+## Bare + HDPMI32I VERDICT (2026-12-21 10:57–~11:29 AST) — HDPMI32i CLEARED, two findings
+
+BARE.BAT v4 as specced (`d6e4e5c4…`), boot option 2,
+~32 min, clean DOOM exit through the batch wrapper.
+BARE.LOG: floor clean, ATHCONN OK, HDPMI32I -r loaded,
+**PIC read (a) A1=85 IRQ11 UNMASKED, PIC read (b)
+after exit A1=85 IRQ11 UNMASKED.** The audit's PM32
+masking bypass did not occur at either end — per the
+commissioned tree the clearance is genuine, not a
+polling fallback. **HDPMI32I.EXE -r is CLEARED.**
+
+- **Finding 1 — recovered hitches (new phenotype).**
+  Census of capture-20261221-105636.pcapng (coverage
+  honestly scoped: the circular etl wrapped; the file
+  holds 11:12:04–11:28:36 and pktmon reported 210,745
+  events lost) shows **seven DynaBook gaps of
+  0.91–1.30 s in three clusters** (11:13:21–25,
+  11:20:55 + 11:21:17, 11:28:15 + 22), DOSBox paused
+  through each in lockstep, cadence otherwise steady
+  ~35 pkt/s with no decay. A ~1 s DynaBook-side stall
+  that recovers: not felt or reported in the 43-min
+  bare run, and never survivable in Option 6. Open
+  question the next split bears on: benign
+  HDPMI-adjacent stall, or the freeze mechanism in
+  miniature that the audio complex feeds to a wedge.
+- **Finding 2 — FNIPXDT tx counter unreliable under
+  HDPMI32i (instrument defect).** Step-19 readout:
+  rx 39927, tx 1158, rx_drops 114, tx_retries 0,
+  tx_fails 0, netisr 18500. The wire refutes the tx
+  figure: 35,391 unique DynaBook UDP packets in the
+  censused half alone. The rx counter is consistent
+  with the wire; the tx counter under-counts when
+  sends are issued under HDPMI's PM context. Rule for
+  future runs: under a DPMI host, FNIPXDT's tx counter
+  is indicative only — the wire is truth. (The v3 bare
+  run's counters were taken under VCPI, not HDPMI, and
+  its verdict rests on survival + clean exit; not
+  impeached by this finding.)
+
+Suspect board: CLEARED — ATH5K.JLM, JemmEx, FNIPXDT,
+DOOM, HDPMI32i, VBE.JLM, PMU.JLM. REMAINING: the
+VSBHDA+QPIEMU+ALIASET audio complex (prime) vs
+NECXWR.JLM. Natural next split (owner's call, not yet
+requested): bare + HDPMI + the audio complex, NECXWR
+still absent.
