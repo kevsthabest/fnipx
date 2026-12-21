@@ -52,6 +52,28 @@ REM S6ALI.LOG into BARE.LOG before exiting. A successful
 REM block end also appends S6ALI.LOG. The stale-log sweep
 REM moved to block entry so an appended log is always this
 REM run's own.
+REM v5.4 - ORDER CHANGE ONLY vs v5.2/v5.1: the audio block
+REM now loads BEFORE the Wi-Fi floor (PREPFRES, then audio,
+REM then CARDBUS..ATHPKT), reproducing Option 6's global
+REM load order for everything that remains. Reason: the
+REM pre-route refusal is NONDETERMINISTIC across cold
+REM boots (owner-confirmed: every restart is a full
+REM shutdown; the warm-carryover suspect is withdrawn).
+REM VSBHDA's pinned binary carries 18 named ALINATIVE
+REM fail= stages (reserve, bind, route-recheck, idle,
+REM baseline, reset, defaults, start, irq-delivery, ...);
+REM neither refusal log contained ANY of them - both
+REM refusals are the generic pre-route line, i.e. the
+REM FIRST admission check: ALIASET's FD0D pre-route was
+REM not there when VSBHDA asked. ALIASET's JLOAD gate
+REM passing does not mean its registration took. Every
+REM historical success of this stack (Option 6 daily,
+REM every ALi kit) registers ALIASET on a quiet machine
+REM with NO network stack resident; both bare attempts
+REM with ATH5K live split 1 success / 1 refusal. The
+REM remedy reproduces the quiet-machine arrangement.
+REM BAREPM0.BAT still carries the v5.2 order; it only
+REM runs behind a lock, when load order is settled.
 REM No arguments. No authorization gates: running it is the order.
 REM Bench law: on any STOP, preserve the screen, power off fully,
 REM and cold boot before any retry. Never run twice in one boot.
@@ -66,49 +88,7 @@ ECHO Step 2: JLOAD PREPFRES.JLM - the dual-qualified FRES host
 ECHO (v5 used BENCH1's FRES.JLM; ALIASET's pre-route needs PREPFRES)
 C:\JLOAD.EXE C:\NECX144\PREPFRES.JLM >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO BADLOAD
-ECHO Step 3: JLOAD CARDBUS.JLM
-JLOAD CARDBUS.JLM >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO BADLOAD
-ECHO Step 4: JLOAD ATH5K.JLM
-JLOAD ATH5K.JLM >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO BADLOAD
-ECHO All modules loaded >> C:\BENCH1\BARE.LOG
-ECHO Step 5: ATHMEM - arena check must be 0
-ATHMEM >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO BADMEM
-ECHO ATHMEM OK >> C:\BENCH1\BARE.LOG
-ECHO Step 6: CBSTART - bridge only
-CBSTART >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO BADCB
-ECHO CBSTART OK >> C:\BENCH1\BARE.LOG
-ECHO Step 7: ATHPROBE - leaves the probe active for ATHCONN
-ATHPROBE >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO BADPROBE
-ECHO ATHPROBE OK >> C:\BENCH1\BARE.LOG
-ECHO Step 8: ATHSTATE - expect probed, no link
-ATHSTATE
-ECHO Step 9: ATHCONN - interactive first connect (BENCH1 build has
-ECHO no /F profile mode; that is the SAWIFI build - do not mix packages)
-ECHO FILM THE SCREEN if you can. Watch the TOP-RIGHT corner: the
-ECHO AT:A..AT:H checkpoints advance as the connect runs - note the
-ECHO last letter you see. Four prompts follow; input does NOT echo:
-ECHO   SSID, Channel 1-11, BSSID (12 hex digits), WPA2 passphrase
-ATHCONN
-IF ERRORLEVEL 1 GOTO CONNFAIL
-ECHO ATHCONN OK >> C:\BENCH1\BARE.LOG
-ECHO Step 10: ATHSTATE - expect connected
-ATHSTATE >> C:\BENCH1\BARE.LOG
-ECHO Step 11: ATHINIT - install the packet driver on the live link
-ATHINIT >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO INITFAIL
-ECHO ATHINIT OK >> C:\BENCH1\BARE.LOG
-ECHO Step 12: ATHPKT - verify INT 60h ownership and address
-ATHPKT >> C:\BENCH1\BARE.LOG
-IF ERRORLEVEL 1 GOTO PKTFAIL
-ECHO ATHPKT OK >> C:\BENCH1\BARE.LOG
-ECHO Step 13: PWRCTL THROTTLE 0 - full speed for the game
-C:\PMU\PWRCTL.COM THROTTLE 0
-ECHO Step 14: audio complex - enter C:\ALILIVE, stale-log sweep
+ECHO Step 3: audio complex - enter C:\ALILIVE, stale-log sweep
 CD \ALILIVE
 IF EXIST S6ALI.LOG DEL S6ALI.LOG
 SET GATE=PREFLIGHT
@@ -118,7 +98,7 @@ IF NOT EXIST VSBHDA.EXE GOTO AUDIOFAIL
 IF NOT EXIST ALITRACE.COM GOTO AUDIOFAIL
 IF NOT EXIST C:\SF2\SC55.SF2 GOTO AUDIOFAIL
 ECHO gate PREFLIGHT OK >> C:\BENCH1\BARE.LOG
-ECHO Step 15: JLOAD ALIASET.JLM, then QPIEMU.DLL (Option 6 order)
+ECHO Step 4: JLOAD ALIASET.JLM, then QPIEMU.DLL (Option 6 order)
 SET GATE=ALIASET
 C:\JLOAD.EXE ALIASET.JLM
 IF ERRORLEVEL 1 GOTO AUDIOFAIL
@@ -127,7 +107,7 @@ SET GATE=QPIEMU
 C:\JLOAD.EXE QPIEMU.DLL
 IF ERRORLEVEL 1 GOTO AUDIOFAIL
 ECHO gate QPIEMU OK >> C:\BENCH1\BARE.LOG
-ECHO Step 16: HDPMI32I -r (after QPIEMU, as in Option 6) + BLASTER
+ECHO Step 5: HDPMI32I -r (after QPIEMU, as in Option 6) + BLASTER
 SET GATE=HDPMI
 C:\VSBTEST\HDPMI32I.EXE -r
 IF ERRORLEVEL 3 GOTO AUDIOFAIL
@@ -136,7 +116,7 @@ SET GATE=BLASTER
 SET BLASTER=A220 I5 D1 H5 T6 P330
 IF NOT "%BLASTER%"=="A220 I5 D1 H5 T6 P330" GOTO AUDIOFAIL
 ECHO gate BLASTER OK >> C:\BENCH1\BARE.LOG
-ECHO Step 17: VSBHDA native audio - Option 6 flags line, verbatim
+ECHO Step 6: VSBHDA native audio - Option 6 flags line, verbatim
 ECHO Starting native audio. If it hangs, power off. See C:\ALILIVE\S6ALI.LOG
 SET GATE=VSBHDA-MAIN
 VSBHDA.EXE /FALITRACE /FALINATIVE /FALIMIDI /FALIVE /P330 /I5 /D1 /H5 /T6 /B2 /PS2048 /F48000 /OPL1 >S6ALI.LOG
@@ -161,7 +141,7 @@ GOTO ALITRDONE
 ECHO advisory ALITRACE: FAILED, continuing >> C:\BENCH1\BARE.LOG
 :ALITRDONE
 ECHO Audio complex loaded >> C:\BENCH1\BARE.LOG
-ECHO Step 18: default bank SC55.SF2 + audio IRQ progress check
+ECHO Step 7: default bank SC55.SF2 + audio IRQ progress check
 ECHO Loading default SoundFont bank SC55.SF2...
 VSBHDA.EXE /FLOAD:C:\SF2\SC55.SF2
 ECHO Default bank step done. If it failed, the built-in bank stays active.
@@ -176,6 +156,48 @@ CD \BENCH1
 ECHO ----- S6ALI.LOG (this run) ----- >> C:\BENCH1\BARE.LOG
 TYPE C:\ALILIVE\S6ALI.LOG >> C:\BENCH1\BARE.LOG
 ECHO Audio complex resident, back in BENCH1 >> C:\BENCH1\BARE.LOG
+ECHO Step 8: JLOAD CARDBUS.JLM
+JLOAD CARDBUS.JLM >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO BADLOAD
+ECHO Step 9: JLOAD ATH5K.JLM
+JLOAD ATH5K.JLM >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO BADLOAD
+ECHO All modules loaded >> C:\BENCH1\BARE.LOG
+ECHO Step 10: ATHMEM - arena check must be 0
+ATHMEM >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO BADMEM
+ECHO ATHMEM OK >> C:\BENCH1\BARE.LOG
+ECHO Step 11: CBSTART - bridge only
+CBSTART >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO BADCB
+ECHO CBSTART OK >> C:\BENCH1\BARE.LOG
+ECHO Step 12: ATHPROBE - leaves the probe active for ATHCONN
+ATHPROBE >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO BADPROBE
+ECHO ATHPROBE OK >> C:\BENCH1\BARE.LOG
+ECHO Step 13: ATHSTATE - expect probed, no link
+ATHSTATE
+ECHO Step 14: ATHCONN - interactive first connect (BENCH1 build has
+ECHO no /F profile mode; that is the SAWIFI build - do not mix packages)
+ECHO FILM THE SCREEN if you can. Watch the TOP-RIGHT corner: the
+ECHO AT:A..AT:H checkpoints advance as the connect runs - note the
+ECHO last letter you see. Four prompts follow; input does NOT echo:
+ECHO   SSID, Channel 1-11, BSSID (12 hex digits), WPA2 passphrase
+ATHCONN
+IF ERRORLEVEL 1 GOTO CONNFAIL
+ECHO ATHCONN OK >> C:\BENCH1\BARE.LOG
+ECHO Step 15: ATHSTATE - expect connected
+ATHSTATE >> C:\BENCH1\BARE.LOG
+ECHO Step 16: ATHINIT - install the packet driver on the live link
+ATHINIT >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO INITFAIL
+ECHO ATHINIT OK >> C:\BENCH1\BARE.LOG
+ECHO Step 17: ATHPKT - verify INT 60h ownership and address
+ATHPKT >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO PKTFAIL
+ECHO ATHPKT OK >> C:\BENCH1\BARE.LOG
+ECHO Step 18: PWRCTL THROTTLE 0 - full speed for the game
+C:\PMU\PWRCTL.COM THROTTLE 0
 ECHO Step 19: PICCHK read (a) - IRQ11 mask AFTER the full stack, before DOOM
 ECHO PIC read (a) after full stack: >> C:\BENCH1\BARE.LOG
 PICCHK
@@ -250,7 +272,7 @@ ECHO STOPPED: ATHPROBE failed. >> C:\BENCH1\BARE.LOG
 ECHO STOPPED: ATHPROBE failed. Power off fully.
 GOTO END
 :CONNFAIL
-ECHO ATHCONN FAILED - see its status line >> C:\BENCH1\BARE.LOG
+ECHO ATHCONN FAILED errorlevel=%ERRORLEVEL% - see its status line >> C:\BENCH1\BARE.LOG
 ECHO ATHCONN FAILED. Do NOT retry in this boot.
 ECHO Photograph the screen NOW, before powering off: the FULL
 ECHO ATHCONN status line (status + stage + start-check or detail)

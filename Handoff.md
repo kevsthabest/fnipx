@@ -1618,3 +1618,79 @@ was a full success), so v5.1's unnamed stop remains
 the GREP moved=1 gate or the ALITRACE gate. v5.2's
 advisories will answer it on any run that gets past
 VSBHDA-MAIN.
+
+## Correction + diagnosis (2026-12-21 15:37) — warm-carryover WITHDRAWN; registration is nondeterministic; v5.4 specced (audio before floor)
+
+The owner states directly: "I don't warm reboot.
+Every restart involved shutting down the device."
+The FNDRIVE seat's busy-controller / warm-carryover
+suspect is **withdrawn in full** — every boot in the
+v5.1/v5.2 sequence was a full shutdown, so the v5.2
+run-2 refusal happened on a guaranteed-cold
+controller, and the 12:35 v5.1 success was equally
+cold. Corrected conclusion: **ALIASET's FD0D
+pre-route registration is nondeterministic across
+cold boots under the identical PREPFRES
+configuration** (right pairing: registered once,
+refused once; wrong pairing: never registered).
+Pairing stands as necessary-looking, not sufficient,
+not outcome-determining. (The ATHCONN-failed run in
+the sequence was most likely a wrong SSID/passkey at
+the hidden prompts, per the owner — no signal there.)
+
+**Diagnosis from the binaries** (ALIASET source is
+Brocolli's CI build, not in the public repos; the
+pinned ALILIVE binaries were pulled via AGENTD and
+read directly — hashes match the v5 pins):
+VSBHDA.EXE `22b5185d…` carries **18 named
+`ALINATIVE: fail=<stage>` strings** — reserve, bind,
+route-recheck, idle (with port/value detail),
+idle-read, controller-baseline, timer-ack,
+local-audio-reset, post-reset-defaults, arm-input,
+pre-isr, isr-init, post-isr, trap-install,
+post-traps, int31-install, start, irq-delivery.
+**Neither refusal log contains any of them.** Both
+refusals are only the generic three lines
+("pre-routed ALi audio unavailable" / "no soundcard
+found" / "VSBHDA not installed"), which places the
+refusal at the **first admission check** — the
+pre-route's availability — upstream of every staged
+check. The nondeterminism therefore lives in
+ALIASET's one-time pre-route registration (or
+VSBHDA's discovery of it), and ALIASET's JLOAD gate
+passing provably does not mean the registration took
+(v5 and v5.2 run 2 both). The exact registration
+internals cannot be read from here; what the record
+does establish is the arrangement correlation: every
+historical success of this stack (Option 6 daily,
+every ALi kit incl. GO.BAT) registers ALIASET on a
+quiet machine with **no network stack resident**;
+both bare attempts with ATH5K live split 1/1. The
+candidate mechanisms consistent with the record —
+ATH5K's resident IRQ/timer activity racing ALIASET's
+registration window, or an ALIASET-internal race the
+quiet arrangement never triggers — are both removed
+by the same remedy.
+
+**Remedy chosen: order, not retry, not settle.**
+The kits' own law forbids an in-boot VSBHDA retry
+("Do not retry VSBHDA in this boot; power off
+first"), and a retry re-queries the same one-time
+registration anyway. No source names a settle step —
+GO.BAT waits for nothing; its distinguishing property
+is quiet, not time, and a wait does not reproduce
+quiet with ATH5K resident. **BARE.BAT v5.4
+(13,121 B, CRLF, `b27b2319…`)** = v5.2 with ONE
+structural change: the audio block loads **before**
+the Wi-Fi floor — FD01CHK → PREPFRES → audio (steps
+3–7) → floor (steps 8–17) → PWRCTL → PICCHK →
+FNIPXDT → DOOM — reproducing Option 6's global load
+order for everything that remains. Named gates,
+advisories, AUDIOFAIL snapshot discipline unchanged;
+one addition answering the seat's residual-gap note:
+:CONNFAIL now logs ATHCONN's errorlevel. Noted on
+the record: BAREPM0.BAT still carries the v5.2 order
+— acceptable, since it runs only behind a lock, when
+the load question is settled; a PM0 refusal would
+name itself via AUDIOFAIL and a reordered PM0 variant
+can be specced then.
