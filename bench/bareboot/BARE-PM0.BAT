@@ -28,13 +28,17 @@ REM NECXWR, VBE, PMU, FNSTACK and AGENTD remain absent.
 REM HDPMI32i was genuinely cleared by v4 (PIC reads A1=85,
 REM IRQ11 UNMASKED at both ends). This run splits the audio
 REM complex from NECXWR.JLM, the last two suspects.
-REM The test is valid only with the ALi DMA engine streaming:
-REM DOOM runs with its Option 6 sound config - music and SFX ON.
+REM Validity rests on machine evidence: S6ALI.LOG's success
+REM text incl. ALIKICK moved=1 (appended into BARE.LOG at
+REM block end). Under /PM0 the PM port traps are off, so
+REM DOOM is SILENT BY DESIGN - audibility is NOT required
+REM and its absence does not void the run.
 REM PICCHK reads stay: (a) after the FULL stack loads, before
 REM DOOM; (b) after DOOM exits. With VSBHDA holding the PM32
 REM INT 73h hook, the A1 state after the run is first-class
-REM evidence either way. FNIPXDT tx counter is indicative only
-REM under HDPMI (v4 finding) - the wire is truth.
+REM evidence either way. FNIPXDT's counters are 16-bit and
+REM wrap at 65536 - read them modulo 65536 against the wire
+REM (the v4 "tx defect" flag was a wrap misread; withdrawn).
 REM v5.1 - ONE change from v5: step 2 loads PREPFRES.JLM
 REM (C:\NECX144, Option 6's FRES host) instead of BENCH1's
 REM FRES.JLM. Diagnosis of v5's step-17 refusal ("ALINATIVE:
@@ -233,8 +237,9 @@ C:\ARM_B\FNIPXDT >> C:\BENCH1\BARE.LOG
 ECHO ===== BAREPM0 RUN DONE ===== >> C:\BENCH1\BARE.LOG
 ECHO.
 ECHO Run over. Report: survival or lock time, BOTH PIC lines (BARE.LOG
-ECHO or the screen), the FNIPXDT counter line, and whether DOOM's
-ECHO music and SFX were audible (the test is void if they were not).
+ECHO or the screen), and the FNIPXDT counter line. NOTE: under
+ECHO /PM0 DOOM is silent BY DESIGN (PM port traps off) - silence
+ECHO does NOT void this run. Validity: S6ALI.LOG moved=1 above.
 GOTO END
 :AUDIOFAIL
 ECHO AUDIO GATE FAILED: %GATE% errorlevel=%ERRORLEVEL% >> C:\BENCH1\BARE.LOG

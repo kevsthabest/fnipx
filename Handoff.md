@@ -1694,3 +1694,53 @@ the record: BAREPM0.BAT still carries the v5.2 order
 the load question is settled; a PM0 refusal would
 name itself via AUDIOFAIL and a reordered PM0 variant
 can be specced then.
+
+## Corrections entry (2026-12-21 15:42, FNDRIVE seat review triage) — tx flag RETRACTED, earlier framing superseded, banners fixed
+
+1. **The FNIPXDT tx-counter "instrument defect"
+   (v4 verdict entry, Finding 2) is RETRACTED.**
+   Verified firsthand in `fnipxd/src/fnipxd.asm`
+   (branch agent/fnipx/fnipxd-direct): `stat_tx_pkts
+   dw 0` at line 115, `inc word [stat_tx_pkts]` at
+   line 1438 — and ALL FNIPXDT counters are 16-bit
+   `dw`. The v4 readout tx=1,158 is one wrap plus
+   1,158 = **66,694 sends ≈ 34.7 pkt/s over the
+   32 minutes, matching the wire**. Counter and wire
+   agree; there is no defect, under HDPMI or
+   otherwise. Read all FNIPXDT counters modulo
+   65,536. The flag originated in the FNDRIVE seat's
+   11:47 note, was filed here in good faith, and is
+   withdrawn by its originator and by this seat —
+   with the correction that this seat repeated it
+   into two batch headers and the v4 verdict without
+   checking the counter's width, which was checkable
+   at the time.
+2. **The v5.2-runs entry (commit 1f2ab4c) carries
+   the pre-correction carryover framing** ("leading
+   suspect: controller state carried across a warm
+   reboot"). That framing is superseded by the
+   324d457 entry: the owner never warm-reboots; the
+   refusal is nondeterministic across cold boots.
+   Read 1f2ab4c's gate/instrumentation facts as
+   standing and its suspect paragraph as withdrawn.
+3. **Verb-5 sharpening (review disassembly, via the
+   FNDRIVE seat):** ALIASET's registration resolves
+   to FD0D identity + verb 0 passing and **verb 5
+   readiness** as the intermittent branch, with
+   ATH5K-live the untested variable — exactly what
+   v5.4's audio-before-floor arrangement tests.
+4. **Validity banners fixed in both batches**
+   (commissioned): the audibility-as-void rule is
+   removed. BARE.BAT (v5.4 lineage, now 13,358 B,
+   `23ff672f…`): validity rests on S6ALI.LOG's
+   success text incl. ALIKICK moved=1; audibility is
+   corroboration only (several Option 6 locks
+   happened with DOOM set to No Sound/GUS, so
+   audibility was never the real gate). BARE-PM0.BAT
+   (now 13,033 B, `db11596b…`): same machine-evidence
+   basis, with audibility explicitly NOT required —
+   under /PM0 the PM port traps are off and PM32 DOOM
+   is silent BY DESIGN; the old banner would have
+   falsely voided a clean run. Both headers also drop
+   the retracted tx-defect note for the modulo-65536
+   reading.
