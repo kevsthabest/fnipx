@@ -1087,3 +1087,52 @@ Handoff.
   Option 6 resident set, no AGENTD profile.
 - State: no build requested. Re-aim is the owner's
   and this seat's next conversation.
+
+## Bare-boot soak specced (2026-12-20, owner's ruling via the FNDRIVE seat)
+
+The Lock #11 discriminator is specced and the spec is
+with the FNDRIVE seat (they stage via AGENTD and arm the
+unfiltered 12 GB capture). Verified firsthand tonight:
+live C:\CONFIG.SYS (1,515 B, `2a1a48d5…`) and
+C:\AUTOEXEC.BAT (12,142 B, `b72f56aa…`, the ALILIVE
+build) pulled via AGENTD; the JLOAD flow is C:\BENCH1's
+own PKT.BAT; the telemetry legend is from
+fnipxd/src/fnipxd.asm (agent/fnipx/fnipxd-direct).
+
+- **No boot construction needed**: menu option 2
+  (ATH5K bench) is already the bare boot — CONFIG.SYS
+  block 2 is `DEVICE=JEMMEX.EXE NOEMS D=64`,
+  DOS=HIGH,UMB, XMSCMD shell; AUTOEXEC :BENCH sets
+  PATH=C:\;C:\BENCH1;C:\FREEDOS\BIN, CDs to BENCH1 and
+  stops at the prompt. No FERRIC.JLM, no HDPMI32I, no
+  VSBHDA/QPIEMU/ALIASET, no NECXWR/VBE/PMU, no AGENTD.
+  No boot file is edited.
+- Sequence (C:\BENCH1\BARE.BAT, 4,284 B CRLF,
+  `10072601…`; no arguments, no OK-sentinel gates,
+  ERRORLEVEL stops only): FD01CHK → JLOAD FRES.JLM →
+  JLOAD CARDBUS.JLM → JLOAD ATH5K.JLM → ATHMEM →
+  CBSTART → ATHPROBE → ATHSTATE → fresh NONCE.BIN via
+  NONCEGEN (the one deviation from PKT.BAT, per Option
+  6's seed law) → ATHCONN /F → ATHSTATE → ATHINIT →
+  ATHPKT → C:\PMU\PWRCTL.COM THROTTLE 0 → FNIPXDT.
+  DHCP is dropped: FNIPXDT is fully static.
+- FNIPXDT: `C:\ARM_B\FNIPXDT 192.168.2.202
+  192.168.2.148` (.202 kept: registered fine in the
+  soak, census keyed to it, unclaimed in a bare boot;
+  ports default 213/8025). Success line "FNIPXD:
+  Direct IPX-over-UDP/213 TSR loaded." FNIPXDT.COM
+  expected `a6c28ab7…` (19,330 B; repo copy verified).
+  Staging owes: BARE.BAT, NONCEGEN.COM and WIFI.CFG
+  copied into C:\BENCH1 (WIFI.CFG machine-side only).
+- DOOM by hand: `CD \GAMES\DOOM`, `IPXSETUP -nodes 2`,
+  25–30 min. Telemetry legend for the lock photo
+  (Mode 13h top row, set on entry / cleared on exit):
+  pixel 0 white (15) = NetISR-entry pump wrapper;
+  pixel 2 yellow (14) = IPX far-entry dispatch;
+  pixel 4 light red (12) = pkt_send_raw (INT 60h
+  send); pixel 6 light green (10) = pkt_receiver
+  upcall; all dark = wedged outside FNIPXDT.
+- Decision tree: survives → Option 6's extra residents
+  convicted, next split is bare + HDPMI32I -r alone;
+  locks → residents cleared, cornered in ATH5K ↔
+  JemmEx ↔ DOOM with the pixels localizing.
