@@ -19,6 +19,20 @@ REM DOOM; (b) after DOOM exits. With VSBHDA holding the PM32
 REM INT 73h hook, the A1 state after the run is first-class
 REM evidence either way. FNIPXDT tx counter is indicative only
 REM under HDPMI (v4 finding) - the wire is truth.
+REM v5.1 - ONE change from v5: step 2 loads PREPFRES.JLM
+REM (C:\NECX144, Option 6's FRES host) instead of BENCH1's
+REM FRES.JLM. Diagnosis of v5's step-17 refusal ("ALINATIVE:
+REM pre-routed ALi audio unavailable"): ALIASET's FD0D
+REM pre-route registers against the FRES build it is paired
+REM with - ALILIVE's own GO.BAT loads the FRES.JLM bundled
+REM beside ALIASET (fdfab17b...), and every proven ALi kit
+REM pins FRES+ALIASET as a pair. BENCH1's FRES (783ef9be...)
+REM hosts the Wi-Fi floor but no audio run ever paired it
+REM with ALIASET; the pre-route never registered. PREPFRES
+REM is the one FRES host Option 6 proves against BOTH the
+REM SAWIFI floor and ALIASET. Order is deliberately NOT
+REM changed: if v5.1 refuses identically, order is convicted
+REM and v5.2 moves the audio block ahead of the floor.
 REM No arguments. No authorization gates: running it is the order.
 REM Bench law: on any STOP, preserve the screen, power off fully,
 REM and cold boot before any retry. Never run twice in one boot.
@@ -29,8 +43,9 @@ ECHO Step 1: FD01CHK - Ferric core must be absent
 FD01CHK >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO BADCHK
 ECHO FD01CHK OK >> C:\BENCH1\BARE.LOG
-ECHO Step 2: JLOAD FRES.JLM
-JLOAD FRES.JLM >> C:\BENCH1\BARE.LOG
+ECHO Step 2: JLOAD PREPFRES.JLM - the dual-qualified FRES host
+ECHO (v5 used BENCH1's FRES.JLM; ALIASET's pre-route needs PREPFRES)
+C:\JLOAD.EXE C:\NECX144\PREPFRES.JLM >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO BADLOAD
 ECHO Step 3: JLOAD CARDBUS.JLM
 JLOAD CARDBUS.JLM >> C:\BENCH1\BARE.LOG

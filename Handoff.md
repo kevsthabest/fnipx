@@ -1423,3 +1423,56 @@ the live AUTOEXEC.BAT** (STANDALONE block, pulled
   the final step; survives with materially worse
   hitch clusters than v4's → graded evidence toward
   the complex, read with PICCHK (b) + corner pixels.
+
+## BARE.BAT v5 run 1 (2026-12-21 ~12:28) — LOAD FINDING at step 17; diagnosed; v5.1 specced
+
+v5's floor ran perfect (ATHCONN status=0 first try),
+ALIASET and QPIEMU "loaded successfully", HDPMI32I -r
+resident — then VSBHDA stopped at its gate.
+C:\ALILIVE\S6ALI.LOG, verbatim: "ALINATIVE: pre-routed
+ALi audio unavailable / Error: no soundcard found /
+Error: VSBHDA not installed." A load finding, not a
+verdict, exactly as the spec framed it.
+
+**Diagnosis (firsthand sources):** /FALINATIVE needs
+the ALi controller **pre-routed** (the ALINAT kits'
+README: the build "uses the known existing ED00/IRQ11
+route; a cold/unrouted or busy controller refuses. It
+does not reset a cold codec or move PCI/IRQ
+resources"), and the pre-route is registered by
+ALIASET against **the FRES build it is paired with**.
+Every proven ALi kit pins FRES+ALIASET as a pair and
+loads its own FRES first: ALILIVE's own GO.BAT (the
+PR #210 resolved-head launcher, pulled live today)
+loads the FRES.JLM bundled beside ALIASET
+(`fdfab17b…`). Six distinct FRES builds are now on
+record (BENCH1/SAWIFI `783ef9be…`, ALINAT `2c24a685…`,
+ALINAT2 `18ed6e92…`, ALINAT3 `8256a870…`, GUS258
+`0b3ba728…`, ALILIVE `fdfab17b…`) — "FRES.JLM" is not
+one thing. **v5 loaded ALIASET against BENCH1's FRES,
+a build no audio run ever paired with it; JLOAD
+accepted the module but the FD0D pre-route never
+registered.** This seat's spec error: the ALILIVE
+binaries were pinned, the FRES pairing was never
+questioned. The seat's hypothesis (b) in its strong
+form (FD01 core required) is refuted — GO.BAT runs on
+the bare Option 2 profile with no FERRIC.JLM. Order
+(audio after a live ATH5K) is NOT yet exonerated —
+the README's "busy controller" clause gives it a
+mechanism — but the pairing defect is sufficient on
+its own and is what the kits' pinning discipline
+names. One variable at a time: pairing first.
+
+**v5.1 (9,616 B, CRLF, `3fff69f6…`)** — ONE change
+from v5: step 2 loads **C:\NECX144\PREPFRES.JLM**
+(`990ae941…`, live-verified via AGENTD today) instead
+of BENCH1's FRES.JLM. PREPFRES is the only FRES host
+Option 6 proves against BOTH sides: its SAWIFI floor
+(the same ATHMEM/CBSTART/ATHPROBE/ATHCONN tool family)
+runs after PREPFRES — FD01CHK included — and its
+ALIASET loads after PREPFRES. Everything else in v5
+is byte-identical, order included. Split: v5.1's
+audio gates pass → pairing was the cause and the soak
+proceeds; v5.1 refuses identically → pairing
+exonerated, order convicted, v5.2 moves the audio
+block ahead of the floor.
