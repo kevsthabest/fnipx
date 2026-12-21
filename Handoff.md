@@ -1571,3 +1571,50 @@ shared-IRQ-11 family, with the audit's three fixes
 (mask CLIENT_EFLAGS.IF in _net_drain_upcalls; SETIF=0
 / mask IF before EOI; IVT 0x73 bridge or ATH5K
 polling-only) as the named next step.
+
+## BARE.BAT v5.2 first runs (2026-12-21 ~13:4x, FNDRIVE seat firsthand from BARE.LOG) — the gate names itself; the refusal is INTERMITTENT
+
+Two runs in the pulled log: one died at ATHCONN (the
+known intermittent connect failure; residual gap
+noted — ATHCONN's status line still lives only on
+screen, worth capturing in a future revision). The
+latest: floor perfect on PREPFRES; audio gates logged
+PREFLIGHT OK, ALIASET OK, QPIEMU OK, HDPMI OK,
+BLASTER OK — then **"AUDIO GATE FAILED: VSBHDA-MAIN
+errorlevel=1"**, with this run's snapshotted
+S6ALI.LOG carrying the ORIGINAL refusal text
+("ALINATIVE: pre-routed ALi audio unavailable / no
+soundcard found / VSBHDA not installed"). The v5.2
+instrumentation did its job — the stop names itself.
+
+**Consequence for the pairing diagnosis: it is
+necessary-looking but not sufficient.** The identical
+PREPFRES configuration registered fully at 12:35
+(v5.1's success log) and refused here, with ALIASET's
+own gate passing — the variance is in the
+registration/pre-route state, not the load. Sample
+sizes stay small (BENCH1 FRES: one refusal; PREPFRES:
+one success, one refusal), so pairing is downgraded
+from conviction to contributing factor. The FNDRIVE
+seat's leading suspect: **controller state carried
+across a warm reboot** — the owner cancelled one
+attempt and rebooted between runs, and the ALINAT
+rule (quoted in the v5.1 diagnosis) warns that a busy
+controller refuses and a native session's clean exit
+is full power-off, not a warm reboot; the v5.1 run
+did open a native session before the machine was
+rebooted for the AGENTD pulls. The prescribed
+discriminator is with the owner: full power-off,
+cold boot, one BARE run — a pass convicts state
+carryover; a VSBHDA-MAIN refusal on a
+guaranteed-cold controller convicts the registration
+itself and returns here with gate + log. No spec
+change requested; BAREPM0 (v5.3) remains staged
+behind a v5.2 lock, as planned.
+
+Retroactive narrowing, for the record: in the v5.1
+run VSBHDA-MAIN demonstrably passed (its S6ALI.LOG
+was a full success), so v5.1's unnamed stop remains
+the GREP moved=1 gate or the ALITRACE gate. v5.2's
+advisories will answer it on any run that gets past
+VSBHDA-MAIN.
