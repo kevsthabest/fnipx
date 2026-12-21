@@ -2,13 +2,20 @@
 REM BARE.BAT - bare-boot DOOM netplay soak setup (Lock #11 discriminator).
 REM Run from boot menu option 2 (ATH5K bench). This batch CDs to
 REM C:\BENCH1 itself. It loads ONLY the Wi-Fi floor - FRES, CARDBUS,
-REM ATH5K - brings the packet driver up, loads FNIPXDT, and STOPS.
-REM It does not launch DOOM; that is a separate manual step.
-REM No arguments. No authorization gates: running it is the order.
-REM v3: the NONCE.BIN refresh step is REMOVED - this is PKT.BAT's
-REM proven flow verbatim through ATHCONN. (A bad seed returns
-REM status 1 in ATHCONN, never 7, so the seed was not attempt 2's
-REM problem; the step is dropped to keep zero deviations.)
+REM ATH5K - and brings the packet driver up: v3's proven floor.
+REM v4 adds ONE resident under test: HDPMI32I.EXE -r (the exact
+REM C:\VSBTEST v3.24 build Option 6 uses), loaded after the floor,
+REM so DOOM's DOS/4GW runs under HDPMI32i instead of its VCPI host.
+REM Nothing else is added: no VSBHDA, QPIEMU, ALIASET, NECXWR,
+REM VBE, PMU, FNSTACK or AGENTD.
+REM v4 also carries the slave-PIC instrument: PICCHK reads port
+REM A1h bit 3 (the IRQ 11 mask) after HDPMI loads (read a) and
+REM after DOOM exits (read b). If IRQ 11 gets masked, ATH5K falls
+REM back to 18.2 Hz timer polling and a survived verdict is
+REM hollow - both readings land in BARE.LOG and on screen.
+REM Unlike v3, v4 launches DOOM itself (IPXSETUP from this batch)
+REM so the post-exit read (b) cannot be forgotten.
+REM No arguments. No authorization gates: running it is the order.
 REM Bench law: on any STOP, preserve the screen, power off fully,
 REM and cold boot before any retry. Never run twice in one boot.
 CD \BENCH1
@@ -63,17 +70,52 @@ IF ERRORLEVEL 1 GOTO PKTFAIL
 ECHO ATHPKT OK >> C:\BENCH1\BARE.LOG
 ECHO Step 13: PWRCTL THROTTLE 0 - full speed for the game
 C:\PMU\PWRCTL.COM THROTTLE 0
-ECHO Step 14: FNIPXDT - telemetry IPX TSR, .202 to LAZYDOG .148
+ECHO Step 14: HDPMI32I -r - the resident under test (VSBTEST v3.24)
+ECHO Its banner must report HDPMI32 now resident.
+C:\VSBTEST\HDPMI32I.EXE -r
+ECHO HDPMI32I -r loaded >> C:\BENCH1\BARE.LOG
+ECHO Step 15: PICCHK read (a) - IRQ11 mask AFTER HDPMI, before DOOM
+ECHO PIC read (a) after HDPMI32I: >> C:\BENCH1\BARE.LOG
+PICCHK
+PICCHK >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO A1SETA
+ECHO PIC read (a): IRQ11 UNMASKED >> C:\BENCH1\BARE.LOG
+GOTO A1DONEA
+:A1SETA
+ECHO PIC read (a): IRQ11 MASKED before DOOM - a survives verdict would be hollow >> C:\BENCH1\BARE.LOG
+ECHO WARNING: IRQ11 is already MASKED before DOOM. Note it in the report.
+:A1DONEA
+ECHO Step 16: FNIPXDT - telemetry IPX TSR, .202 to LAZYDOG .148
 ECHO The next line must read: FNIPXD: Direct IPX-over-UDP/213 TSR loaded.
 C:\ARM_B\FNIPXDT 192.168.2.202 192.168.2.148
 ECHO ===== BARE SETUP DONE ===== >> C:\BENCH1\BARE.LOG
 ECHO.
-ECHO Link up, packet driver live, FNIPXDT resident - nothing else loaded.
-ECHO Now run DOOM by hand:
-ECHO   CD \GAMES\DOOM
-ECHO   IPXSETUP -nodes 2
-ECHO Play 25-30 minutes. If it locks, photograph the top-left corner
-ECHO of the frozen screen BEFORE powering off.
+ECHO Floor up, HDPMI32I + FNIPXDT resident - nothing else loaded.
+ECHO Step 17: DOOM - IPXSETUP launches the game from this batch, so
+ECHO the post-exit PIC read (b) cannot be forgotten. Play 25-30 min.
+ECHO If it locks, photograph the top-left corner BEFORE powering off.
+CD \GAMES\DOOM
+IPXSETUP -nodes 2
+CD \BENCH1
+ECHO ===== DOOM EXITED ===== >> C:\BENCH1\BARE.LOG
+ECHO Step 18: PICCHK read (b) - IRQ11 mask AFTER DOOM exit
+ECHO PIC read (b) after DOOM exit: >> C:\BENCH1\BARE.LOG
+PICCHK
+PICCHK >> C:\BENCH1\BARE.LOG
+IF ERRORLEVEL 1 GOTO A1SETB
+ECHO PIC read (b): IRQ11 UNMASKED >> C:\BENCH1\BARE.LOG
+GOTO A1DONEB
+:A1SETB
+ECHO PIC read (b): IRQ11 MASKED - PM32 IRQ11 bypass proven >> C:\BENCH1\BARE.LOG
+ECHO NOTE: IRQ11 ended MASKED - ATH5K was on timer polling. See run card.
+:A1DONEB
+ECHO Step 19: FNIPXDT counters
+C:\ARM_B\FNIPXDT
+C:\ARM_B\FNIPXDT >> C:\BENCH1\BARE.LOG
+ECHO ===== BARE V4 RUN DONE ===== >> C:\BENCH1\BARE.LOG
+ECHO.
+ECHO Run over. Report: survival or lock time, BOTH PIC lines (BARE.LOG
+ECHO or the screen), and the FNIPXDT counter line.
 GOTO END
 :BADCHK
 ECHO STOPPED: Ferric core is resident - wrong boot profile. >> C:\BENCH1\BARE.LOG

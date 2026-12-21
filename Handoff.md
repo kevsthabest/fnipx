@@ -1275,3 +1275,50 @@ retained on LAZYDOG unconverted (its pcapng would run
 exit and the liveness checks, not on the capture.
 Raw BARE.LOG: LAZYDOG
 C:\Users\kevst\fndrive-hw-stage\BARE-FULL.LOG.
+
+## BARE.BAT v4 specced (2026-12-21, owner's ruling 10:35 via the FNDRIVE seat) — bare + HDPMI32I split
+
+Post-verdict triage (external audit, spot-verified by
+the FNDRIVE seat) cleared VBE.JLM and PMU.JLM from
+source (no IRQ/timer hooks). Live suspects: HDPMI32I,
+VSBHDA+QPIEMU+ALIASET, NECXWR. This run splits
+HDPMI32i from the other two.
+
+- **v4 = v3's floor verbatim + `C:\VSBTEST\HDPMI32I.EXE
+  -r`** after ATHPKT/PWRCTL, before FNIPXDT and DOOM,
+  so DOS/4GW runs under HDPMI32i (PM32) instead of its
+  VCPI host. Nothing else added. The HDPMI copy is
+  pinned: C:\VSBTEST\HDPMI32I.EXE, **v3.24**, 37,120 B,
+  `5289ec1b…` — verified firsthand by AGENTD pull from
+  the live machine today (matches the mirror; the root
+  v3.20 copy is NOT used).
+- **The 0xA1 instrument**: ATH5K hooks IRQ 11 only via
+  VMM_HOOK_V86_INT_CHAIN, no real-mode IVT 73h handler;
+  under HDPMI32i an unhooked PM32 IRQ 11 can reflect to
+  the BIOS IVT 73h stub, which masks IRQ 11 on slave
+  PIC port A1h bit 3 — ATH5K then silently survives on
+  its 18.2 Hz timer polling and a survives verdict
+  would be hollow. New tool **PICCHK.COM** (114 B,
+  `ac980af7…`, NASM 2.16.03, source committed): reads
+  port A1h, prints `PIC A1=XX IRQ11=UNMASKED/MASKED`,
+  ERRORLEVEL = bit 3. Pure read, changes nothing.
+  (FreeDOS DEBUG could read the port interactively but
+  gives no pinnable, batch-loggable line — hence the
+  tiny tool.) The batch records read (a) after HDPMI
+  loads and read (b) after DOOM exits, both to BARE.LOG
+  and screen; neither reading gates the run.
+- **Structure change vs v3**: v4 launches DOOM itself
+  (`IPXSETUP -nodes 2` from the batch) so read (b) and
+  the FNIPXDT counter capture (step 19, no-arg report)
+  cannot be forgotten. Film-the-screen discipline at
+  ATHCONN carried over unchanged.
+- **BARE.BAT v4: 6,635 B, CRLF, `d6e4e5c4…`** — written
+  with zero trailing spaces (the v3 transit lesson) and
+  committed with PICCHK.ASM/.COM under bench/bareboot/;
+  git pull is the only transfer channel.
+- Decision tree: locks → HDPMI32i↔ATH5K convicted
+  without audio present; survives + bit 3 CLEAR at both
+  reads → HDPMI32i genuinely cleared (next split:
+  audio complex vs NECXWR); survives + bit 3 SET at
+  read (b) → the PM32 IRQ 11 bypass is proven, HDPMI32i
+  NOT cleared, the masking itself becomes the mechanism.
