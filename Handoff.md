@@ -1531,3 +1531,43 @@ too; the stale-log sweep moved to block entry so an
 appended log is always the current run's own.
 Everything else (PREPFRES step 2, placement, PICCHK,
 wrapper, counters) is v5.1 verbatim.
+
+## BARE-PM0.BAT v5.3 specced (2026-12-21, owner's ruling 13:23 via the FNDRIVE seat) — the /PM0 discriminator, staged-and-waiting
+
+Commissioned NOW so it is staged before v5.2 runs:
+if v5.2 locks, the follow-up needs no spec round-trip.
+**v5.3 = v5.2 verbatim plus ONE functional change:
+the VSBHDA main flags line gains /PM0.** Verified by
+diff: the only other deltas are the identity line,
+the v5.3 header note, and the BAREPM0 run markers in
+BARE.LOG. Delivered as a SEPARATE file —
+`bench/bareboot/BARE-PM0.BAT`, **12,755 B, CRLF,
+`5406b245…`** — staged by the FNDRIVE seat as
+C:\BENCH1\BAREPM0.BAT; v5.2 remains C:\BENCH1\BARE.BAT
+and remains the next run.
+
+Basis (upstream audit, FNDRIVE seat's firsthand
+verification at the pinned VSBHDA source commit —
+upstream d141496 pristine + ALI5451.DRV only):
+PTRAP.C installs _hdpmi_CliHandler when bPM; MAIN.C
+defaults /PM=true and Option 6 passes no /PM, so the
+handler is armed in production; its STACKIO.ASM path
+converts DOOM's pushfd;pop eax;cli (589Ch) into
+INT 31h AX=0901h. /PM0 skips the CliHandler install
+AND the PM port traps, while the 93.75 Hz PM32 IRQ 11
+SwitchStackISR, ALi DMA and QPIEMU keep running —
+separating Fault #1 from the Fault #2/#3 family
+(IVT 0x73 hijack past ATH5K's V86 chain hook + VPIC
+0xA1 refusal; SETIF=1 across PIC_SendEOI(11) and the
+LPMS unwind). MAIN.C refuses /PM0 /RM0 together;
+v5.3 flips /PM only.
+
+Run card (commissioned wording): a v5.3 survival
+convicts the /PM machinery with the CliHandler as
+named prime (the port traps fall in the same stroke;
+separating them is a further run). A v5.3 lock
+exonerates Fault #1 and convicts the Fault #2/#3
+shared-IRQ-11 family, with the audit's three fixes
+(mask CLIENT_EFLAGS.IF in _net_drain_upcalls; SETIF=0
+/ mask IF before EOI; IVT 0x73 bridge or ATH5K
+polling-only) as the named next step.
