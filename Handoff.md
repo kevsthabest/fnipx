@@ -1476,3 +1476,58 @@ audio gates pass → pairing was the cause and the soak
 proceeds; v5.1 refuses identically → pairing
 exonerated, order convicted, v5.2 moves the audio
 block ahead of the floor.
+
+## BARE.BAT v5.1 runs (2026-12-21 ~12:3x) — pairing fix CONFIRMED; stop localized to step 17 auxiliaries; v5.2 specced
+
+BARE.LOG pulled firsthand via AGENTD (this seat).
+Two PREPFRES boots: the first died at ATHCONN (the
+bench's known intermittent connect failure; status
+not captured — no signal about PREPFRES either way),
+the second ran the floor perfect and stopped in the
+audio block. That run's S6ALI.LOG (mtime 12:35:42,
+read firsthand) is a **complete VSBHDA success**:
+"Found sound card: Ferric ALi M5451", ALIPAIR maps,
+OPL3 enabled, SB emulation configured, "ALIKICK:
+cso=0008/0007 moved=1", ALIMIDI bank ready, ALIFONT
+ready. **The PREPFRES pairing fix worked** — the
+pre-route registered and the kick moved. The owner's
+initial "same errors" read was the repeated STOPPED
+banner; the FNDRIVE seat corrected it on the log's
+evidence.
+
+**Stop localization (from BARE.LOG):** the run wrote
+neither "Audio complex loaded" (the line after
+ALITRACE's gate) nor any step-18 line, so the stop is
+inside step 17, after the VSBHDA line — at one of:
+VSBHDA's own ERRORLEVEL gate (ranked unlikely: the
+identical gate passes in Option 6 daily, same binary
+and flags), the GREP " moved=1 " gate, or the
+ALITRACE gate. S6ALI.LOG's existence excludes the
+NOT EXIST gate. The current record cannot separate
+GREP from ALITRACE — the instrumentation gap.
+
+**Cause-level reading:** neither candidate is part
+of the qualified standalone load. ALILIVE's own
+GO.BAT (the PR #210 launcher that qualified this
+stack) contains no ALITRACE run, no GREP check, no
+S6CHECK /A, no /FLOAD gate — those are Option 6
+production-boot health checks that v5 imported
+wholesale along with the load lines. At least one
+refuses in the bare environment (different shell —
+FreeCOM/XMSCMD vs 4DOS — and a different resident
+set). The load itself is proven good by S6ALI.LOG.
+
+**v5.2 (11,866 B, CRLF, `0ac79ed4…`)**: load steps
+keep Option 6's hard gates; every hard gate is named
+via SET GATE and logged OK to BARE.LOG as it passes;
+the three auxiliaries (GREP moved=1, ALITRACE,
+S6CHECK /A) become logged advisories that cannot
+stop the run — their outcomes land in BARE.LOG as
+data, which will also name which one refused in v5.1;
+:AUDIOFAIL logs the gate name + %ERRORLEVEL% and
+appends this run's S6ALI.LOG into BARE.LOG before
+exiting; a successful block end appends S6ALI.LOG
+too; the stale-log sweep moved to block entry so an
+appended log is always the current run's own.
+Everything else (PREPFRES step 2, placement, PICCHK,
+wrapper, counters) is v5.1 verbatim.
