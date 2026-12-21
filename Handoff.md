@@ -1231,3 +1231,47 @@ copy is otherwise byte-identical. v3 is therefore
 committed to this branch at `bench/bareboot/BARE.BAT`
 — git is the byte-exact channel; the staged blob
 verifies 4,752 B / `db7da940…`, matching the pin.
+
+## Bare-boot soak VERDICT (2026-12-21 09:39–~10:22 AST) — SURVIVED
+
+BARE.BAT v3 (`db7da940…`, staged byte-exact from the
+committed copy), boot option 2, FNDRIVE seat running,
+owner at the machine. BARE.LOG shows the complete
+clean sequence: FD01CHK resident=0, FRES/CARDBUS/ATH5K
+loaded, ATHMEM arena=0, CBSTART status=0, ATHPROBE
+status=0, **ATHCONN OK** (interactive, first try — the
+PKT.BAT-verbatim leg), ATHSTATE connected, ATHINIT
+status=0, ATHPKT status=0, BARE SETUP DONE. FNIPXDT
+(.202→.148), then DOOM netplay for **~43 minutes —
+past the 30-min target, 3.5× lock #11's 12:27** —
+ending in a **clean exit**. Owner-read counters:
+rx 47229, tx 23120, rx_drops 189 (0.4%), tx_retries 0,
+tx_fails 0, netisr 18668. Part played, part idle at the
+E1M2 exit (lockstep flow runs either way); wire
+liveness verified live at 10:07 and 10:18.
+
+**Verdict — the decision tree's top branch: ATH5K.JLM,
+JemmEx, FNIPXDT and DOOM (DOS/4GW over VCPI) are
+CLEARED. The hard freeze lives in Option 6's extra
+residents.** Eleven locks' suspect set collapses to
+the Option 6 delta: HDPMI32I.EXE, the VSBHDA/QPIEMU/
+ALIASET audio complex, NECXWR, VBE, PMU, PREPFRES,
+FNSTACK/FNDRIVED/AGENTD — all absent here.
+
+Next split on the tree (owner's call, not yet
+requested): bare + HDPMI32I.EXE -r alone — separates
+HDPMI32i itself from the VSBHDA/shared-IRQ audio
+complex. To be specced the same way when called for.
+
+Loose ends, honestly recorded: attempt 2's status=7
+stage suffix was never captured; the identical flow
+connected first-try today, so it stands as an
+intermittent connect-stage failure, unexplained at
+stage level and not blocking. Wire record is partial:
+coverage from 09:40:43 (512 MB circular), then the
+12 GB unfiltered etl `capture-20261221-094311.etl`
+retained on LAZYDOG unconverted (its pcapng would run
+~27 GB); the verdict rests on the counters, the clean
+exit and the liveness checks, not on the capture.
+Raw BARE.LOG: LAZYDOG
+C:\Users\kevst\fndrive-hw-stage\BARE-FULL.LOG.
