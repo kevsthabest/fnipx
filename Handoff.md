@@ -1812,3 +1812,67 @@ indirect call through a pointer slot).
   /FALIVE (dropping the flag whose requirements
   /PM0 cannot meet) — specced at that point, against
   the fixed stack, not parked now.
+
+## Load-mask correction + ask-1 ruling (2026-12-21 16:17, BARE.LOG pulled and read firsthand by this seat)
+
+**Correction to the v5.4 verdict as first filed:**
+the mask was set during the LOAD, not during play.
+The pulled BARE.LOG (18,486 B) shows the v5.4 run's
+PIC read (a) — after the full stack, before DOOM —
+already at **A1=8D**, read (b) 8D again. ATH5K ran
+the whole session on its timer fallback; the
+strangle was whole-session, not a decay. The same
+log holds a second, earlier 8D pair: a v5.2-order
+run that completed (audio registered with ATH5K
+live, all gates and advisories OK — ALITRACE
+included) and read (a)/(b) 8D/8D with a DOOM session
+of rx=1, netisr=0 — starved from the first second.
+And the v4 pair in the same log reads 85/85. So:
+mask set in the audio load, in both orders, never
+without audio. Also logged: v5.4 attempt 1 died at
+ATHCONN **errorlevel=7** (the CONNFAIL capture
+worked as specced), attempt 2 is the degraded run
+above, its S6ALI snapshot a complete success;
+BAREPM0's gate line reads VSBHDA-MAIN errorlevel=255
+with the ALIFONT line + Exception 0D dump verbatim.
+
+**Ask 1 — who masks IRQ 11: ruled from the pinned
+binaries' own code** (all three pulled and read by
+this seat; hashes match the v5 pins):
+- **ALIASET.JLM — cleared as the writer.** Its only
+  two port-A1h sites are READS: it samples the slave
+  mask and the ELCR (port 4D1h) during route
+  verification and branches on bit 3. It observes the
+  mask; nowhere does it write it (no out-to-A1
+  encoding exists in the module).
+- **QPIEMU.DLL — cleared.** 2,560 B, no PIC-port
+  code at all (zero A1/21/A0 access patterns).
+- **VSBHDA.EXE — the only candidate that writes PIC
+  mask state.** Its ALi-driver code only reads A1
+  (the mask checks behind fail=start /
+  fail=irq-delivery). But its PM trap core — the
+  stack-switch trampoline at file offset 0x14C00 —
+  restores the physical master mask (out 21h) from a
+  supplied byte and re-enables virtual interrupts
+  via INT 31h AX=0901h on exit, with a DX-addressed
+  slave write in the same region: the VIRQ layer
+  owns physical PIC state while traps are armed.
+  The resting bit-3-set state is consistent with
+  that layer programming the physical slave mask
+  from its virtual mask image on the install/start
+  path (the audit's strip-bit-3 rule covers
+  game-originated trapped writes, not this path),
+  or with it leaving in place a mask set by the V86
+  reflection (BIOS IVT 0x73 stub) when the freshly
+  started engine's first IRQ 11s arrived before the
+  PM hook was fully armed. The binaries cannot fully
+  separate those two sub-paths; both live inside
+  "VSBHDA's VIRQ layer, at install/start" — which is
+  the seat's candidate (VSBHDA's own doing at
+  install). The fix surface is the audit's family
+  #3 (SETIF/EOI + mask handling in that layer),
+  with the IVT 0x73 bridge covering the reflection
+  sub-path; the fix authors should look at the VIRQ
+  layer's install-time mask image first.
+
+Ask 2 (the /PM0 vehicle ruling) stands as delivered.
