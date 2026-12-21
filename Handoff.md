@@ -1220,3 +1220,14 @@ athconn.asm + the BENCH1 package's binaries/logs:
   AT-checkpoint discipline, and CONNFAIL demands a
   photo of the full status line + last AT: letter
   before power-off.
+
+## BARE.BAT v3 byte channel (2026-12-20 ~23:18)
+
+The FNDRIVE seat's paste reconstruction of v3 came
+out 4 bytes short (4,748 B / `c6e0bc0f…`): the chat
+layer stripped trailing spaces from the four REM
+header lines the v3 patch added (lines 7–10). Their
+copy is otherwise byte-identical. v3 is therefore
+committed to this branch at `bench/bareboot/BARE.BAT`
+— git is the byte-exact channel; the staged blob
+verifies 4,752 B / `db7da940…`, matching the pin.
