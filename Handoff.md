@@ -1136,3 +1136,38 @@ fnipxd/src/fnipxd.asm (agent/fnipx/fnipxd-direct).
   convicted, next split is bare + HDPMI32I -r alone;
   locks → residents cleared, cornered in ATH5K ↔
   JemmEx ↔ DOOM with the pixels localizing.
+
+## Bare-boot attempt 1 (2026-12-20 ~22:55) — stopped at step 10; spec error, corrected
+
+BARE.BAT v1 ran under the FNDRIVE seat's staging.
+BARE.LOG (pulled via AGENTD, verbatim with that seat):
+FD01CHK resident=0; FRES/CARDBUS/ATH5K all "loaded
+successfully"; ATHMEM arena check=0; CBSTART status=0;
+ATHPROBE status=0; the step-9 seed refresh passed;
+**ATHCONN status=1** and the batch stopped per bench
+law. The floor is healthy — everything up to the
+connect step is proven in the bare boot.
+
+- **status=1 is ATHCONN's invalid-command-line exit**
+  (ferric-drivers athconn.asm: the .invalid path
+  assigns status 1; table: 0 ok, 1 invalid, 3 alloc
+  failure, 5 query/policy refusal, 6 DMA blocked,
+  7 retained, 9 missing input). No connection was
+  attempted: the log has no bssid/auth line.
+- **Root cause is this seat's spec error.** BENCH1's
+  ATHCONN.COM (`0b411acb…`) contains no WIFI.CFG code
+  at all — strings-verified: no WIFI.CFG string, no
+  profile error message, only the four interactive
+  prompts. /F belongs to the newer SAWIFI ATHCONN
+  build (`cf6e4d77…`, Option 6's). The spec paired
+  BENCH1's client with SAWIFI's /F convention.
+  Swapping the SAWIFI client in is NOT the fix — both
+  packages forbid mixing clients across resident sets.
+- **Fix: BARE.BAT v2** (4,461 B, CRLF, `fde0009b…`),
+  sent to the FNDRIVE seat for re-staging. Only step
+  10 changes: interactive `ATHCONN` with no arguments,
+  exactly as BENCH1's PKT.BAT step 9 runs it (prompts:
+  SSID, channel, BSSID 12 hex, passphrase — none
+  echo). The BENCH1 WIFI.CFG copy is inert for this
+  build. Everything else in v1 stands as run-proven
+  through step 9.
