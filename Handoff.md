@@ -1876,3 +1876,82 @@ this seat; hashes match the v5 pins):
   layer's install-time mask image first.
 
 Ask 2 (the /PM0 vehicle ruling) stands as delivered.
+
+## URGENT CORRECTION (2026-12-21 16:33, FNDRIVE seat, verified against upstream VSBHDA d141496 source) — the 8D readings are the VPIC SHADOW; mask mechanism retracted; Fault #2 re-based on the IRQ 11 livelock
+
+**The A1=8D readings are VSBHDA's virtual shadow,
+not the physical PIC.** PICCHK runs in V86; with
+VSBHDA resident its in-A1h traps to VPIC_Read, which
+returns vpic.Mask[1] and never touches hardware
+(VIRQ.C:117). VPIC_Init snapshots the cold A1 (0x8D)
+at MAIN.C:544, BEFORE PIC_UnmaskIRQ(11) writes 0x85
+to the real PIC via UntrappedIO_OUT (MAIN.C:607);
+the shadow is never updated (VIRQ.C:168-169; a
+trapped write likewise caches the caller's 0x8D at
+VIRQ.C:54 before stripping bit 3 for hardware at
+:61). **Physical A1 was 0x85, UNMASKED, in every
+audio run** — proven in our own record: MIDI played
+and ALIKICK reported moved=1, both impossible
+without live hardware IRQ 11 service.
+
+**Retracted:** the physical-mask claims in the
+ba0f699 filing (v5.4 verdict's mechanism) and the
+3c92cf1 ask-1 ruling in its physical claim ("the
+mask writer is VSBHDA's VIRQ layer at
+install/start"). What survives of 3c92cf1: the
+ALIASET and QPIEMU writer-clearances (neither writes
+the physical port — still true), the log facts
+(reads, counters, drops), and the load-order fix.
+This seat's share, owned: the ask-1 disassembly
+walked through VPIC's shadow reads without
+connecting them to PICCHK's own V86 reads, and the
+MIDI-played contradiction was already in this seat's
+evidence when the ruling was written.
+
+**Fault #2's conviction STANDS, re-based** on the
+review's mechanism: PM32 IRQ 11 → SwitchStackISR
+chains via HDPMI's callrmproc to the BIOS INT 73h
+stub (bypassing ATH5K's VMM_HOOK_V86_INT_CHAIN) →
+BIOS A1 access traps through QPIEMU → VPIC round
+trip → **AR2413 PISR never cleared → the unmasked
+level line re-fires immediately**. A livelock per RX
+frame: sub-1 FPS, MIDI starvation, 28% drops, the
+rx=1 session, and Option 6's escalation to hard lock
+all fit. v4's 85/85 pair remains the only physical
+PIC reads in the log.
+
+**The verification criterion is FALSIFIED.** V86
+PICCHK prints 8D on any VSBHDA-resident run even
+with all three fixes working. It must be replaced
+before any verification run is specced: a Ring-0 A1
+read (ATH5K-side, bypassing the V86 IOPB trap) or a
+VSBHDA fix making VPIC_Init/PIC_UnmaskIRQ update
+vpic.Mask[1]. **Both batches' PICCHK texts are
+corrected in this commit** (BARE.BAT 13,840 B,
+`7f8cee90…`; BARE-PM0.BAT 13,515 B, `4c58e30e…`):
+the reads stay as shadow-state evidence, the headers
+and branch lines now say so, and no verdict may rest
+on them as physical mask state. No batch goes out
+carrying "PICCHK 85h = pass."
+
+**/PM0's crash is root-caused exactly** (review,
+seat-verified): upstream MAIN.C:254 typo —
+PTRAP_Uninstall_PortTraps(gvars.rm, gvars.rm) passes
+rm as bPM; under /PM0 the HDPMI detect was skipped
+(MAIN.C:491), HDPMIAPI_Entry null; ALIFONT refusal →
+errexit → _hdpmi_set_cli_handler(NULL): mov ax,9
+(EAX=9) + FF 1D through the null pointer — matching
+the dump register-for-register. This seat's
+(b)-refined filing was directionally right; the typo
+is the mechanism. The review's cleaner Fault #1
+vehicle: fix :254 and add a build switch to skip
+the CliHandler install — tests #1 with full /FALIVE
+and sound intact (a build-side vehicle, not a
+batch).
+
+**Fix order per the review:** (iii) first (IVT 0x73
+bridge — mind HDPMI's 512-byte real-mode stack — or
+polling-only as the 1-line proof), (i) mandatory
+regardless, (ii) with the SETIF jitter caution.
+**The v5.4 run cleared neither Fault #1 nor
+NECXWR**; the post-fix 25–30 min soak decides both.

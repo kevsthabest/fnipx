@@ -34,9 +34,16 @@ REM block end). Under /PM0 the PM port traps are off, so
 REM DOOM is SILENT BY DESIGN - audibility is NOT required
 REM and its absence does not void the run.
 REM PICCHK reads stay: (a) after the FULL stack loads, before
-REM DOOM; (b) after DOOM exits. With VSBHDA holding the PM32
-REM INT 73h hook, the A1 state after the run is first-class
-REM evidence either way. FNIPXDT's counters are 16-bit and
+REM DOOM; (b) after DOOM exits. CORRECTION (2026-12-21):
+REM with VSBHDA resident, PICCHK runs in V86 and its A1 read
+REM traps to VPIC_Read - it returns VSBHDA's VIRTUAL SHADOW
+REM (vpic.Mask[1], snapshotted cold at 8Dh, never updated),
+REM NOT the physical PIC (physically 85h/unmasked in every
+REM audio run - MIDI playing proves live IRQ 11 service).
+REM The reads are shadow-state evidence only; NO verdict
+REM may rest on them as physical mask state. The v4 reads
+REM (no VSBHDA resident) were physical and stand.
+REM FNIPXDT's counters are 16-bit and
 REM wrap at 65536 - read them modulo 65536 against the wire
 REM (the v4 "tx defect" flag was a wrap misread; withdrawn).
 REM v5.1 - ONE change from v5: step 2 loads PREPFRES.JLM
@@ -201,11 +208,12 @@ ECHO PIC read (a) after full stack: >> C:\BENCH1\BARE.LOG
 PICCHK
 PICCHK >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO A1SETA
-ECHO PIC read (a): IRQ11 UNMASKED >> C:\BENCH1\BARE.LOG
+ECHO PIC read (a): shadow bit3 CLEAR before DOOM >> C:\BENCH1\BARE.LOG
 GOTO A1DONEA
 :A1SETA
-ECHO PIC read (a): IRQ11 MASKED before DOOM - a survives verdict would be hollow >> C:\BENCH1\BARE.LOG
-ECHO WARNING: IRQ11 is already MASKED before DOOM. Note it in the report.
+ECHO PIC read (a): shadow bit3 SET before DOOM - VPIC shadow, NOT the physical PIC >> C:\BENCH1\BARE.LOG
+ECHO NOTE: with VSBHDA resident the A1 read is its VPIC shadow
+ECHO (cold snapshot 8Dh). It does not report the physical PIC.
 :A1DONEA
 ECHO Step 20: FNIPXDT - telemetry IPX TSR, .202 to LAZYDOG .148
 ECHO The next line must read: FNIPXD: Direct IPX-over-UDP/213 TSR loaded.
@@ -225,10 +233,10 @@ ECHO PIC read (b) after DOOM exit: >> C:\BENCH1\BARE.LOG
 PICCHK
 PICCHK >> C:\BENCH1\BARE.LOG
 IF ERRORLEVEL 1 GOTO A1SETB
-ECHO PIC read (b): IRQ11 UNMASKED >> C:\BENCH1\BARE.LOG
+ECHO PIC read (b): shadow bit3 CLEAR after DOOM >> C:\BENCH1\BARE.LOG
 GOTO A1DONEB
 :A1SETB
-ECHO PIC read (b): IRQ11 MASKED - mask state is first-class evidence >> C:\BENCH1\BARE.LOG
+ECHO PIC read (b): shadow bit3 SET after DOOM - VPIC shadow, NOT the physical PIC >> C:\BENCH1\BARE.LOG
 ECHO NOTE: IRQ11 ended MASKED. Photograph this screen; see run card.
 :A1DONEB
 ECHO Step 23: FNIPXDT counters
