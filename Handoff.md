@@ -1171,3 +1171,52 @@ connect step is proven in the bare boot.
   echo). The BENCH1 WIFI.CFG copy is inert for this
   build. Everything else in v1 stands as run-proven
   through step 9.
+
+## Bare-boot attempt 2 (2026-12-20 ~23:14) — ATHCONN status=7; retained explained, v3 sent
+
+Attempt 2 (BARE.BAT v2, interactive step 10): floor
+identical and clean through ATHPROBE, seed gate passed,
+then **ATHCONN status=7** on screen; the owner stopped
+per bench law. No capture (the run was unarmed on the
+FNDRIVE side). Researched from ferric-drivers
+athconn.asm + the BENCH1 package's binaries/logs:
+
+- **"Retained" is the resident ATH5K.JLM holding the
+  session/DMA arena after a failed connect transaction
+  instead of releasing it** — deliberate (the card may
+  still DMA into that arena). Local to the DynaBook;
+  the AP holds nothing. Sanctioned clear is the cold
+  boot, which the owner did — attempt 2's 7 is a FRESH
+  retention minted by its own transaction (attempt 1
+  never connected), so the power-off is not
+  contradicted; it clears state, it cannot repair the
+  failing stage. No release step is missing from the
+  sequence: ATHDISC disconnects live sessions, ATHJOIN
+  is the recovery package's rejoin-on-retained-lease
+  tool, ATHNET a test client — none clears a retention.
+- **The seed is exonerated**: in athconn.asm every seed
+  failure (NONCE.BIN unopenable / not exactly 32 bytes)
+  exits status 1 (.invalid), never 7. Attempt 2 read a
+  valid seed and failed inside the transaction.
+- Package split confirmed by hash: BENCH1 ATH5K.JLM
+  `47c1ea79…` ≠ SAWIFI `ac1bab01…` (CARDBUS/FRES
+  identical) — the intervening Option 6 success does
+  not exercise this resident's connect path. BENCH1's
+  own logs hold both ATHCONN OK runs and two FAILED
+  runs — the mode is familiar in bench work.
+- **Decisive missing datum: the stage suffix.** A
+  status-7 line ends with stage=start-retained +
+  start-check=NN, or stage=session-cleanup-retained +
+  detail=…, or state-unavailable / scan stages /
+  unknown (all strings verified present in BENCH1's
+  binary). Only the number was relayed. BENCH1's
+  CHK.BAT exists for this: the checkpoint resident
+  paints AT:A..AT:H in the top-right corner as the
+  connect advances.
+- **BARE.BAT v3 sent** (4,752 B, CRLF, `db7da940…`):
+  seed refresh removed (connect leg is now PKT.BAT
+  verbatim — hygiene, not claimed as the fix), the
+  ATHCONN step adopts CHK.BAT's film-the-screen /
+  AT-checkpoint discipline, and CONNFAIL demands a
+  photo of the full status line + last AT: letter
+  before power-off.
