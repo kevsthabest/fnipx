@@ -1,0 +1,14 @@
+[host_peer] listening on 127.0.0.1:10099
+[host_peer] QEMU connected
+[host_peer] registered ('192.0.2.1', 40000) in slot 0
+[host_peer] host client registered, node c00002019c40
+[host_peer] <- guest UDP 192.0.2.2:8025 30 bytes ffff001e000000000000000000000000
+[host_peer] registered ('192.0.2.2', 8025) in slot 1
+[host_peer] -> guest UDP :8025 30 bytes ffff001e000000000000c00002021f59
+[host_peer] -> guest UDP :8025 36 bytes ffff0024000000000000ffffffffffff
+[host_peer] -> guest UDP ack duplicate
+[host_peer] -> guest UDP :8025 36 bytes ffff0024000000000000ffffffffffff
+[host_peer] <- guest UDP 192.0.2.2:8025 36 bytes ffff0024000000000000c00002019c40
+[host_peer] reply from guest, node c00002021f59
+[host_peer] -> guest UDP :8025 34 bytes ffff0022000000000000c00002021f59
+[host_peer] HOSTPEER PASS

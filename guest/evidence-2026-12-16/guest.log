@@ -1,0 +1,21 @@
+FNIPX GUEST TEST START 
+Packet driver for NE2000, version 11.4.3
+Packet driver skeleton copyright 1988-93, Crynwr Software.
+This program is freely copyable; source must be available; NO WARRANTY.
+See the file COPYING.DOC for details; send FAX to +1-315-268-9201 for a copy.
+
+System: [345]86 processor, ISA bus, Two 8259s
+Packet driver software interrupt is 0x60 (96)
+Interrupt number 0x9 (9)
+I/O port 0x300 (768)
+My Ethernet address is 52:54:00:12:34:56
+FNSTACK spike installed. Run FNSTACK /T with peer ready.
+FNSTACK spike resident (poll mode).
+FNIPX: registered with the IPXNET server.
+
+FNTEST ADDR OK
+FNTEST BCAST OK
+FNTEST REPLY OK
+FNTEST UNICAST OK
+FNTEST PASS
+FNIPX GUEST TEST END 
