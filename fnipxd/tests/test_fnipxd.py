@@ -887,3 +887,63 @@ def test_32bit_counters_print_above_65535():
 
     assert h.exited and h.exit_code == 0
     assert b"tx=66694" in bytes(h.stdout)
+
+
+def test_netisr_wrapper_throttles_ath_demand_poll():
+    h = DosHarness()
+    h.ath_jlm_mode = "ok"
+    h.install()
+    assert h.exited and h.exit_code == 0
+    assert h.call_ipx(bx=0, dx=0x9B86)["al"] == 0
+    write_ecb(h, APP_SEG, 0x0200, 0x9B86, [(APP_SEG, 0x0300, 64)])
+    assert h.call_ipx(bx=4, si=0x0200, es=APP_SEG)["al"] == 0
+
+    # Minimal NetISR stub: pushf / pop word [cs:0500h] / iret
+    stub = bytes([0x9C, 0x2E, 0x8F, 0x06, 0x00, 0x05, 0xCF])
+    h.mu.mem_write(linear(APP_SEG, 0x0600), stub)
+    h.set_ivt(0x61, APP_SEG, 0x0600)
+    h.invoke_hooked_int21(0x4B00)
+    w_seg, w_off = h.get_ivt(0x61)
+    assert w_seg == PSP_SEG
+
+    sent_off = 0xF400
+    h.mu.mem_write(linear(APP_SEG, sent_off), b"\xF4")
+
+    def invoke_netisr_if0():
+        h.mu.reg_write(UC_X86_REG_SS, STACK_SEG)
+        h.mu.mem_write(linear(STACK_SEG, 0x1A00 - 6), struct.pack("<HHH", sent_off, APP_SEG, 0x0002))
+        h.mu.reg_write(UC_X86_REG_SP, 0x1A00 - 6)
+        h.mu.reg_write(UC_X86_REG_EFLAGS, 0x0002)  # IF=0
+        h.mu.reg_write(UC_X86_REG_CS, w_seg)
+        h.mu.reg_write(UC_X86_REG_IP, w_off)
+        for _ in range(20):
+            cs = h.mu.reg_read(UC_X86_REG_CS)
+            ip = h.mu.reg_read(UC_X86_REG_IP)
+            if linear(cs, ip) == linear(APP_SEG, sent_off):
+                break
+            h.mu.emu_start(linear(cs, ip), linear(APP_SEG, sent_off), count=50000)
+            if h._deferred_ath_drain:
+                h._deferred_ath_drain = False
+                while h.ath_hw_rx:
+                    h.inject_rx_frame(h.ath_hw_rx.pop(0))
+                continue
+            break
+
+    polls_before = h.ath_poll_calls
+    for _ in range(63):
+        invoke_netisr_if0()
+    assert h.ath_poll_calls == polls_before
+
+    # 64th NetISR entry must trigger exactly one ATH5K demand-poll and drain the queued frame
+    h.mu.mem_write(linear(APP_SEG, 0x0500), struct.pack("<H", 0xFFFF))
+    rx_ipx = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 0x869B,
+                           b"\x00\x00\x00\x00", b"\x0A\x0B\x0C\x0D\x0E\x0F", 0x869B, 34) + b"DIV!"
+    h.ath_hw_rx.append(build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, rx_ipx))
+    invoke_netisr_if0()
+
+    seen_flags = struct.unpack("<H", h.mu.mem_read(linear(APP_SEG, 0x0500), 2))[0]
+    assert h.ath_poll_calls == polls_before + 1
+    assert not h.ath_hw_rx
+    assert seen_flags != 0xFFFF and (seen_flags & 0x0200) == 0
+    assert h.mu.mem_read(linear(APP_SEG, 0x0200 + 8), 2) == b"\x00\x00"
+    assert bytes(h.mu.mem_read(linear(APP_SEG, 0x0300 + 30), 4)) == b"DIV!"

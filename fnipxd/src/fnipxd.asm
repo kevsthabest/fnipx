@@ -1794,7 +1794,15 @@ netisr_wrapper:
         INC32 stat_netisr
         cmp byte [busy_flag], 0
         jne .skip
+        ; Throttle Ring-0 ATH5K demand-poll to 1 in 64 NetISR entries
+        ; (~880 Hz at DOOM's ~56 kHz NetISR spin rate); always drain rx_ring.
+        test byte [stat_netisr], 63
+        jnz .drain_only
         call service_rx_poll
+        jmp .after_rx
+.drain_only:
+        call drain_rx
+.after_rx:
         call service_ping
         call service_aes
 .skip:
