@@ -802,30 +802,19 @@ service_rx:
                                   ; packet (found after DOOM froze
                                   ; in-game on hardware, 2026-12-16)
         popf
-%ifdef DIAG_PUMP
-        ; Diagnostic build only (FNIPXNP.COM, always paired with
-        ; DIAG_NOCB): with no callback registered, FNSTACK's
-        ; INT 1Ch tick never polls, and neither a timeout-0
-        ; receive nor a transmit promotes received frames from
-        ; the stack's rx ring into its queue — so in a game,
-        ; which makes no DOS-idle calls, nothing would ever
-        ; arrive. Pump the stack's private service entry
-        ; (INT 2Fh AX=D7F2h, the same poll its own wait and
-        ; idle paths use) once per drain, before reading the
-        ; queue. The result is ignored: FF02h only means the
-        ; stack is mid-service, and the drain below reads
-        ; whatever is already queued. Whether a consumer may
-        ; use this entry in a shipped build is a contract
-        ; question for the FNSTACK seat; this is a diagnostic.
-        mov ax, 0D7F2h
-        int 2Fh
-%endif
         mov cx, 4                 ; bounded work per call; the
                                   ; counter rides the stack because
                                   ; udp_recv_rx loads CX with the
                                   ; FNSTACK handle for its own call
 .loop:
         push cx
+%ifdef DIAG_PUMP
+        ; Pump FNSTACK's private service entry (D7F2h) on each drain
+        ; iteration so both RX ring slots (plus any burst arrival) can
+        ; be promoted and delivered within a single NetISR/IPX entry.
+        mov ax, 0D7F2h
+        int 2Fh
+%endif
         xor ax, ax                ; timeout 0 — never wait here
         call udp_recv_rx          ; BX = length on success
         pop cx
@@ -1663,6 +1652,7 @@ int21_np2:
 ; IPX entry points at all.
 ; ---------------------------------------------------------------------------
 netisr_wrapper:
+        pushf
         pusha
         push ds
         push es
@@ -1674,6 +1664,7 @@ netisr_wrapper:
         pop es
         pop ds
         popa
+        popf
         jmp far [cs:netisr_orig]
 %endif
 
