@@ -40,6 +40,10 @@ MAX_AES         equ 16
 DEFAULT_SRV_PORT equ 213
 DEFAULT_LOC_PORT equ 8025
 
+ATH_JLM_ID      equ 0FD0Ah
+ATH_VERB_POLL   equ 0030h
+ATH_POLL_MAGIC  equ 575Ah
+
 ; ECB layout
 ECB_LINK        equ 0
 ECB_ESR         equ 4
@@ -75,10 +79,15 @@ HDR_SRC_SOCKET  equ 28
 %endif
 %endmacro
 
+%macro INC32 1
+        add word [%1], 1
+        adc word [%1+2], 0
+%endmacro
+
 ; ---------------------------------------------------------------------------
 ; Resident state
 ; ---------------------------------------------------------------------------
-magic_sig       dw 04458h       ; 'XD' signature for status query
+magic_sig       dw 03258h       ; 'X2' signature (32-bit counter layout)
 
 my_ip           db 0, 0, 0, 0
 server_ip       db 0, 0, 0, 0
@@ -92,6 +101,8 @@ ip_id           dw 1
 
 pkt_handle_arp  dw 0FFFFh
 pkt_handle_ip   dw 0FFFFh
+ath_entry       dd 0            ; FAR16 V86 entry for ATH5K FD0Ah JLM
+ath_poll_ok     db 0            ; 1 if ATH5K verb 0x30 verified at load
 
 ; IPX identity learned from DOSBox IPXNET registration ACK
 local_net       db 0, 0, 0, 0
@@ -111,13 +122,13 @@ np2_hooked      db 0
 np2_vector      db 0
 
 ; Diagnostic counters (readable by re-running FNIPXD with no args)
-stat_rx_pkts    dw 0
-stat_tx_pkts    dw 0
-stat_rx_drops   dw 0
-stat_tx_retries dw 0
-stat_tx_fails   dw 0
-stat_arp_rx     dw 0
-stat_netisr     dw 0
+stat_rx_pkts    dd 0
+stat_tx_pkts    dd 0
+stat_rx_drops   dd 0
+stat_tx_retries dd 0
+stat_tx_fails   dd 0
+stat_arp_rx     dd 0
+stat_netisr     dd 0
 
 ; Socket, Listen, and AES tables
 socket_table    times MAX_SOCKETS dw 0
@@ -196,7 +207,7 @@ pkt_receiver:
         mov [bp+4], ax            ; saved DI
         jmp .done
 .drop_full:
-        inc word [stat_rx_drops]
+        INC32 stat_rx_drops
 .refuse:
         mov bp, sp
         mov word [bp+0], 0        ; ES = 0
@@ -280,7 +291,7 @@ ipx_dispatch:
         ; Drain RX ring + pending ping + AES timers (bounded, IF-preserving)
         cmp byte [busy_flag], 0
         jne .skip_service
-        call drain_rx
+        call service_rx_poll
         call service_ping
         call service_aes
 .skip_service:
@@ -713,7 +724,7 @@ do_send_packet:
         call send_udp_tx          ; AX = 0 on success, else error
         test ax, ax
         jz .send_ok
-        inc word [stat_tx_fails]
+        INC32 stat_tx_fails
         mov al, 0FFh              ; ECB completion records error
         jmp .complete_send
 .send_ok:
@@ -786,6 +797,47 @@ gather_fragments:
         pop si
         pop dx
         pop cx
+        ret
+
+; ath_demand_poll: if ATH5K verb 0x30 is available and idle, pull pending RX
+; frames from the Wi-Fi hardware ring into rx_ring via pkt_receiver.
+; Preserves all registers and caller FLAGS (including IF=0 under DPMI).
+ath_demand_poll:
+        cmp byte [ath_poll_ok], 0
+        je .ret
+        cmp byte [busy_flag], 0
+        jne .ret
+        cmp word [rx_reserved], 0
+        jne .ret
+        inc byte [busy_flag]
+        pushf
+        pusha
+        push ds
+        push es
+        mov ax, ATH_VERB_POLL
+        xor bx, bx
+        call far [ath_entry]
+        pop es
+        pop ds
+        popa
+        dec byte [busy_flag]
+        popf
+.ret:
+        ret
+
+; service_rx_poll: drain any already-queued rx_ring frames first (avoiding
+; false ring drops), then demand-poll ATH5K and drain any newly pulled frames.
+service_rx_poll:
+        push bx
+        mov bx, [rx_head]
+        shl bx, 1
+        cmp word [rx_sizes+bx], 0
+        pop bx
+        je .poll
+        call drain_rx
+.poll:
+        call ath_demand_poll
+        call drain_rx
         ret
 
 ; ---------------------------------------------------------------------------
@@ -872,7 +924,7 @@ process_eth_frame:
         mov ax, [si+40]
         cmp ax, [my_ip+2]
         jne .ignore
-        inc word [stat_arp_rx]
+        INC32 stat_arp_rx
         mov ax, [si+20]           ; opcode
         cmp ax, 0100h             ; ARP Request (1)
         je .arp_req
@@ -1013,7 +1065,7 @@ process_eth_frame:
         call read_bios_tick
         mov [arp_tick], ax
         pop ax
-        inc word [stat_rx_pkts]
+        INC32 stat_rx_pkts
         ; Deliver IPX payload directly from rx_ring slot (DI+8, len AX)
         mov si, di
         add si, 8
@@ -1222,6 +1274,7 @@ call_esr:
         push ds
         push es
         pushf
+        cli
         call far [es:si+ECB_ESR]
         popf
         pop es
@@ -1435,7 +1488,7 @@ send_udp_tx:
         call pkt_send_raw
         test ax, ax
         jnz .out
-        inc word [stat_tx_pkts]
+        INC32 stat_tx_pkts
 .out:
         pop di
         pop si
@@ -1511,7 +1564,7 @@ pkt_send_raw:
         jne .fail
         dec bx
         jz .fail
-        inc word [stat_tx_retries]
+        INC32 stat_tx_retries
         jmp .try
 .ok:
         xor ax, ax
@@ -1738,10 +1791,18 @@ netisr_wrapper:
         push cs
         pop ds
         VGA_MARK 0, 15
-        inc word [stat_netisr]
+        INC32 stat_netisr
         cmp byte [busy_flag], 0
         jne .skip
+        ; Throttle Ring-0 ATH5K demand-poll to 1 in 64 NetISR entries
+        ; (~880 Hz at DOOM's ~56 kHz NetISR spin rate); always drain rx_ring.
+        test byte [stat_netisr], 63
+        jnz .drain_only
+        call service_rx_poll
+        jmp .after_rx
+.drain_only:
         call drain_rx
+.after_rx:
         call service_ping
         call service_aes
 .skip:
@@ -1791,7 +1852,7 @@ install:
         int 2Fh
         cmp al, 0FFh
         jne .print_usage
-        cmp word [es:magic_sig], 04458h
+        cmp word [es:magic_sig], 03258h
         jne .print_usage
         call print_resident_status
         mov ax, 4C00h
@@ -1901,6 +1962,33 @@ install:
         jc .err_access
         mov [pkt_handle_ip], ax
 
+        ; Probe optional ATH5K.JLM (FD0Ah) demand-poll verb 0x30
+        xor ax, ax
+        mov es, ax
+        xor di, di
+        mov ax, 1684h
+        mov bx, ATH_JLM_ID
+        int 2Fh
+        mov ax, es
+        or ax, di
+        jz .no_ath_poll
+        mov [ath_entry], di
+        mov [ath_entry+2], es
+        push ds
+        push es
+        mov ax, ATH_VERB_POLL
+        xor bx, bx
+        call far [ath_entry]
+        pop es
+        pop ds
+        jc .no_ath_poll
+        cmp bx, ATH_POLL_MAGIC
+        jne .no_ath_poll
+        test ax, ax
+        jnz .no_ath_poll
+        mov byte [ath_poll_ok], 1
+.no_ath_poll:
+
         ; Step 1: ARP-resolve server_ip (up to 4 attempts x ~18 ticks)
         mov cx, 4
 .arp_try:
@@ -1909,7 +1997,7 @@ install:
         call read_bios_tick
         mov bx, ax                ; start tick
 .arp_wait:
-        call drain_rx
+        call service_rx_poll
         cmp byte [peer_mac_valid], 1
         je .arp_ok
         call read_bios_tick
@@ -1923,7 +2011,10 @@ install:
 
 .arp_ok:
         pop cx
-        ; Step 2: Send 30-byte DOSBox IPXNET registration packet once
+        ; Step 2: Send 30-byte DOSBox IPXNET registration packet (up to 4 attempts x ~23 ticks)
+        mov cx, 4
+.reg_try:
+        push cx
         mov word [tx_ipx+HDR_CHECKSUM], 0FFFFh
         mov word [tx_ipx+HDR_LENGTH], 1E00h
         mov byte [tx_ipx+HDR_TRANSPORT], 0
@@ -1945,22 +2036,29 @@ install:
         mov bx, IPX_HDR_LEN
         call send_udp_tx
         test ax, ax
-        jnz .reg_fail
+        jnz .reg_tx_fail
 
-        ; Wait up to 91 BIOS ticks (~5 s) for registration ACK
+        ; Wait up to 23 BIOS ticks (~1.26 s per attempt) for registration ACK
         call read_bios_tick
         mov bx, ax
 .reg_wait:
-        call drain_rx
+        call service_rx_poll
         cmp byte [registered], 1
-        je .reg_ok
+        je .reg_ok_pop
         call read_bios_tick
         sub ax, bx
-        cmp ax, 91
+        cmp ax, 23
         jb .reg_wait
+        pop cx
+        loop .reg_try
+        jmp .reg_fail
+.reg_tx_fail:
+        pop cx
 .reg_fail:
         mov dx, msg_reg_fail
         jmp .fail_release
+.reg_ok_pop:
+        pop cx
 
 .reg_ok:
         ; Snapshot IVT[60h..66h] before hooking so NP2 can detect IPXSETUP's vector
@@ -2141,19 +2239,28 @@ print_str:
         int 21h
         ret
 
-print_u16:
+; print_u32: prints unsigned 32-bit value in DX:AX (high:low) in decimal
+print_u32:
         push ax
         push bx
         push cx
         push dx
+        push si
         xor cx, cx
         mov bx, 10
 .div:
+        push ax                   ; save low word
+        mov ax, dx                ; divide high word by 10
         xor dx, dx
-        div bx
+        div bx                    ; AX = q_hi, DX = rem1
+        mov si, ax                ; SI = q_hi
+        pop ax                    ; DX:AX = rem1:old_lo
+        div bx                    ; AX = q_lo, DX = digit
         push dx
         inc cx
-        test ax, ax
+        mov dx, si                ; DX:AX = q_hi:q_lo
+        mov si, ax
+        or si, dx
         jnz .div
 .out:
         pop dx
@@ -2161,6 +2268,7 @@ print_u16:
         mov ah, 02h
         int 21h
         loop .out
+        pop si
         pop dx
         pop cx
         pop bx
@@ -2172,27 +2280,33 @@ print_resident_status:
         mov dx, msg_stat_hdr
         call print_str
         mov ax, [es:stat_rx_pkts]
-        call print_u16
+        mov dx, [es:stat_rx_pkts+2]
+        call print_u32
         mov dx, msg_stat_tx
         call print_str
         mov ax, [es:stat_tx_pkts]
-        call print_u16
+        mov dx, [es:stat_tx_pkts+2]
+        call print_u32
         mov dx, msg_stat_drop
         call print_str
         mov ax, [es:stat_rx_drops]
-        call print_u16
+        mov dx, [es:stat_rx_drops+2]
+        call print_u32
         mov dx, msg_stat_retry
         call print_str
         mov ax, [es:stat_tx_retries]
-        call print_u16
+        mov dx, [es:stat_tx_retries+2]
+        call print_u32
         mov dx, msg_stat_fail
         call print_str
         mov ax, [es:stat_tx_fails]
-        call print_u16
+        mov dx, [es:stat_tx_fails+2]
+        call print_u32
         mov dx, msg_stat_nisr
         call print_str
         mov ax, [es:stat_netisr]
-        call print_u16
+        mov dx, [es:stat_netisr+2]
+        call print_u32
         mov dx, msg_crlf
         call print_str
         ret

@@ -101,6 +101,11 @@ class DosHarness:
         self.watch_if = False
         self.vga_writes: list[tuple[int, int]] = []
         self.pending_rx: list[bytes] = []
+        self.ath_jlm_mode: str = "absent"  # "absent", "ok", "bad_magic"
+        self.ath_hw_rx: list[bytes] = []
+        self.ath_poll_calls: int = 0
+        self.drop_reg_acks: int = 0
+        self._deferred_ath_drain: bool = False
 
         self._init_memory()
         self.mu.hook_add(UC_HOOK_INTR, self._on_intr)
@@ -168,11 +173,36 @@ class DosHarness:
             return
         if intno == 0x2F:
             ax = self.mu.reg_read(UC_X86_REG_AX)
+            bx = self.mu.reg_read(UC_X86_REG_BX)
             seg, off = self.get_ivt(0x2F)
+            if ax == 0x1684 and bx == 0xFD0A:
+                if self.ath_jlm_mode != "absent":
+                    self.mu.mem_write(linear(DOS_SEG, 0x0100), b"\xCD\xF0\xCB")
+                    self.mu.reg_write(UC_X86_REG_ES, DOS_SEG)
+                    self.mu.reg_write(UC_X86_REG_DI, 0x0100)
+                else:
+                    self.mu.reg_write(UC_X86_REG_ES, 0)
+                    self.mu.reg_write(UC_X86_REG_DI, 0)
+                return
             if ax == 0x7A00 and seg == PSP_SEG:
                 self.mu.reg_write(UC_X86_REG_AX, (ax & 0xFF00) | 0xFF)
                 self.mu.reg_write(UC_X86_REG_ES, PSP_SEG)
                 # Find ipx_entry_far by invoking actual handler if needed; during install 2Fh isn't hooked yet
+            return
+        if intno == 0xF0:
+            fl = self.mu.reg_read(UC_X86_REG_EFLAGS)
+            self.mu.reg_write(UC_X86_REG_EFLAGS, fl & ~1)
+            assert self.mu.reg_read(UC_X86_REG_AX) == 0x0030
+            if self.ath_jlm_mode == "bad_magic":
+                self.mu.reg_write(UC_X86_REG_BX, 0x1234)
+                self.mu.reg_write(UC_X86_REG_AX, 0)
+                return
+            self.mu.reg_write(UC_X86_REG_BX, 0x575A)
+            self.mu.reg_write(UC_X86_REG_AX, 0)
+            self.ath_poll_calls += 1
+            if self.ath_hw_rx:
+                self._deferred_ath_drain = True
+                self.mu.emu_stop()
             return
         if intno == 0x7A:
             # Software INT 7Ah -> jump into TSR int7a_handler via IRET frame
@@ -237,11 +267,14 @@ class DosHarness:
             elif frame[12:14] == b"\x08\x00" and self.auto_reg_ack and len(frame) >= 72:
                 ipx = frame[42:72]
                 if ipx[16:18] == b"\x00\x02" and ipx[10:16] == b"\x00" * 6:
-                    ack = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 2,
-                                        b"\x00\x00\x00\x00", b"\x00" * 6, 2)
-                    self.pending_rx.append(
-                        build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, ack)
-                    )
+                    if self.drop_reg_acks > 0:
+                        self.drop_reg_acks -= 1
+                    else:
+                        ack = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 2,
+                                            b"\x00\x00\x00\x00", b"\x00" * 6, 2)
+                        self.pending_rx.append(
+                            build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, ack)
+                        )
         else:
             set_cf(True)
 
@@ -364,6 +397,10 @@ class DosHarness:
             for _ in range(400):
                 if self.exited:
                     break
+                if self._deferred_ath_drain:
+                    self._deferred_ath_drain = False
+                    while self.ath_hw_rx:
+                        self.inject_rx_frame(self.ath_hw_rx.pop(0))
                 if self.pending_rx:
                     frm = self.pending_rx.pop(0)
                     self.inject_rx_frame(frm)
@@ -416,7 +453,18 @@ class DosHarness:
         try:
             self.mu.reg_write(UC_X86_REG_CS, entry_seg)
             self.mu.reg_write(UC_X86_REG_IP, entry_off)
-            self.mu.emu_start(linear(entry_seg, entry_off), linear(APP_SEG, sent_off), count=100000)
+            for _ in range(20):
+                cs = self.mu.reg_read(UC_X86_REG_CS)
+                ip = self.mu.reg_read(UC_X86_REG_IP)
+                if linear(cs, ip) == linear(APP_SEG, sent_off):
+                    break
+                self.mu.emu_start(linear(cs, ip), linear(APP_SEG, sent_off), count=100000)
+                if self._deferred_ath_drain:
+                    self._deferred_ath_drain = False
+                    while self.ath_hw_rx:
+                        self.inject_rx_frame(self.ath_hw_rx.pop(0))
+                    continue
+                break
         finally:
             if h is not None:
                 self.mu.hook_del(h)
@@ -734,3 +782,168 @@ def test_vga_telemetry_variant_marks_and_clears_pixels():
     # Calling IPX works identically with telemetry enabled
     assert h.call_ipx(bx=0, dx=0x9B86)["al"] == 0
     assert bytes(h.mu.mem_read(0xA0000, 8)) == b"\x00" * 8
+
+
+def test_ath5k_demand_poll_drains_hw_rx_and_preserves_if_zero():
+    # Mode "ok": probe succeeds, demand-poll drains queued hw_rx on RelinquishControl with IF=0
+    h = DosHarness()
+    h.ath_jlm_mode = "ok"
+    h.install()
+    assert h.exited and h.exit_code == 0
+    assert h.ath_poll_calls >= 1
+    assert h.call_ipx(bx=0, dx=0x9B86)["al"] == 0
+    write_ecb(h, APP_SEG, 0x0200, 0x9B86, [(APP_SEG, 0x0300, 64)])
+    assert h.call_ipx(bx=4, si=0x0200, es=APP_SEG)["al"] == 0
+
+    polls_before = h.ath_poll_calls
+    rx_ipx = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 0x869B,
+                           b"\x00\x00\x00\x00", b"\x0A\x0B\x0C\x0D\x0E\x0F", 0x869B, 34) + b"POLL"
+    h.ath_hw_rx.append(build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, rx_ipx))
+    res = h.call_ipx(bx=0x0A, via_far=True, if_flag=0)
+    assert not res["if_violated"]
+    assert h.ath_poll_calls > polls_before
+    assert not h.ath_hw_rx
+    assert h.mu.mem_read(linear(APP_SEG, 0x0200 + 8), 2) == b"\x00\x00"
+    assert bytes(h.mu.mem_read(linear(APP_SEG, 0x0300 + 30), 4)) == b"POLL"
+
+    # Mode "absent": no FD0Ah JLM present, normal install and zero poll calls
+    h_abs = DosHarness()
+    h_abs.ath_jlm_mode = "absent"
+    h_abs.install()
+    assert h_abs.exited and h_abs.exit_code == 0
+    assert h_abs.ath_poll_calls == 0
+
+    # Mode "bad_magic": probe rejects non-575Ah marker, never calls poll after load
+    h_bad = DosHarness()
+    h_bad.ath_jlm_mode = "bad_magic"
+    h_bad.install()
+    assert h_bad.exited and h_bad.exit_code == 0
+    assert h_bad.ath_poll_calls == 0
+
+
+def test_registration_retries_on_lost_first_ack():
+    h = DosHarness()
+    h.drop_reg_acks = 2
+    h.install()
+    assert h.exited and h.exit_code == 0
+    reg_pkts = [
+        f for f in h.tx_frames
+        if len(f) >= 72 and f[12:14] == b"\x08\x00"
+        and f[42 + 16:42 + 18] == b"\x00\x02" and f[42 + 10:42 + 16] == b"\x00" * 6
+    ]
+    assert len(reg_pkts) == 3
+
+
+def test_esr_invoked_with_if_zero_and_restores_caller_if():
+    h = DosHarness()
+    h.install()
+    assert h.call_ipx(bx=0, dx=0x9B86)["al"] == 0
+
+    # ESR stub: pushf / pop word [cs:0502h] / retf
+    esr_stub = bytes([0x9C, 0x2E, 0x8F, 0x06, 0x02, 0x05, 0xCB])
+    h.mu.mem_write(linear(APP_SEG, 0x0600), esr_stub)
+    h.mu.mem_write(linear(APP_SEG, 0x0502), struct.pack("<H", 0xFFFF))
+
+    write_ecb(h, APP_SEG, 0x0200, 0x9B86, [(APP_SEG, 0x0300, 64)], esr=(APP_SEG, 0x0600))
+    assert h.call_ipx(bx=4, si=0x0200, es=APP_SEG)["al"] == 0
+
+    rx_ipx = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 0x869B,
+                           b"\x00\x00\x00\x00", b"\x0A\x0B\x0C\x0D\x0E\x0F", 0x869B, 34) + b"ESR!"
+    h.inject_rx_frame(build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, rx_ipx))
+
+    res = h.call_ipx(bx=0x0A, via_far=True, if_flag=1)
+    seen_flags = struct.unpack("<H", h.mu.mem_read(linear(APP_SEG, 0x0502), 2))[0]
+    assert seen_flags != 0xFFFF
+    assert (seen_flags & 0x0200) == 0, "ESR must execute with IF=0 per Novell IPX spec"
+    assert (res["eflags"] & 0x0200) != 0, "caller IF=1 must be restored after ESR returns"
+    assert bytes(h.mu.mem_read(linear(APP_SEG, 0x0300 + 30), 4)) == b"ESR!"
+
+
+def test_32bit_counters_print_above_65535():
+    h = DosHarness()
+    h.install()
+    assert h.exited and h.exit_code == 0
+
+    # Locate magic_sig ('X2' = 0x3258) in resident image and write 66694 to stat_tx_pkts (+105)
+    res_bytes = bytes(h.mu.mem_read(linear(PSP_SEG, 0x0100), 0x40))
+    magic_off = 0x0100 + res_bytes.index(b"\x58\x32")
+    stat_tx_off = magic_off + 105
+    h.mu.mem_write(linear(PSP_SEG, stat_tx_off), struct.pack("<I", 66694))
+
+    # Run a second FNIPXD instance with empty cmdline at query_seg to query resident counters
+    query_seg = 0x6000
+    h.mu.mem_write(linear(query_seg, 0x0100), h.binary)
+    h.mu.mem_write(linear(query_seg, 0x0080), b"\x00\r")
+    h.stdout.clear()
+    h.exited = False
+    h.exit_code = None
+    h.mu.reg_write(UC_X86_REG_CS, query_seg)
+    h.mu.reg_write(UC_X86_REG_DS, query_seg)
+    h.mu.reg_write(UC_X86_REG_ES, query_seg)
+    h.mu.reg_write(UC_X86_REG_SS, query_seg)
+    h.mu.reg_write(UC_X86_REG_SP, 0xFFFE)
+    h.mu.reg_write(UC_X86_REG_IP, 0x0100)
+    h.mu.emu_start(linear(query_seg, 0x0100), 0xFFFFF, count=50000)
+
+    assert h.exited and h.exit_code == 0
+    assert b"tx=66694" in bytes(h.stdout)
+
+
+def test_netisr_wrapper_throttles_ath_demand_poll():
+    h = DosHarness()
+    h.ath_jlm_mode = "ok"
+    h.install()
+    assert h.exited and h.exit_code == 0
+    assert h.call_ipx(bx=0, dx=0x9B86)["al"] == 0
+    write_ecb(h, APP_SEG, 0x0200, 0x9B86, [(APP_SEG, 0x0300, 64)])
+    assert h.call_ipx(bx=4, si=0x0200, es=APP_SEG)["al"] == 0
+
+    # Minimal NetISR stub: pushf / pop word [cs:0500h] / iret
+    stub = bytes([0x9C, 0x2E, 0x8F, 0x06, 0x00, 0x05, 0xCF])
+    h.mu.mem_write(linear(APP_SEG, 0x0600), stub)
+    h.set_ivt(0x61, APP_SEG, 0x0600)
+    h.invoke_hooked_int21(0x4B00)
+    w_seg, w_off = h.get_ivt(0x61)
+    assert w_seg == PSP_SEG
+
+    sent_off = 0xF400
+    h.mu.mem_write(linear(APP_SEG, sent_off), b"\xF4")
+
+    def invoke_netisr_if0():
+        h.mu.reg_write(UC_X86_REG_SS, STACK_SEG)
+        h.mu.mem_write(linear(STACK_SEG, 0x1A00 - 6), struct.pack("<HHH", sent_off, APP_SEG, 0x0002))
+        h.mu.reg_write(UC_X86_REG_SP, 0x1A00 - 6)
+        h.mu.reg_write(UC_X86_REG_EFLAGS, 0x0002)  # IF=0
+        h.mu.reg_write(UC_X86_REG_CS, w_seg)
+        h.mu.reg_write(UC_X86_REG_IP, w_off)
+        for _ in range(20):
+            cs = h.mu.reg_read(UC_X86_REG_CS)
+            ip = h.mu.reg_read(UC_X86_REG_IP)
+            if linear(cs, ip) == linear(APP_SEG, sent_off):
+                break
+            h.mu.emu_start(linear(cs, ip), linear(APP_SEG, sent_off), count=50000)
+            if h._deferred_ath_drain:
+                h._deferred_ath_drain = False
+                while h.ath_hw_rx:
+                    h.inject_rx_frame(h.ath_hw_rx.pop(0))
+                continue
+            break
+
+    polls_before = h.ath_poll_calls
+    for _ in range(63):
+        invoke_netisr_if0()
+    assert h.ath_poll_calls == polls_before
+
+    # 64th NetISR entry must trigger exactly one ATH5K demand-poll and drain the queued frame
+    h.mu.mem_write(linear(APP_SEG, 0x0500), struct.pack("<H", 0xFFFF))
+    rx_ipx = build_ipx_hdr(b"\x00\x00\x00\x00", ASSIGNED_NODE, 0x869B,
+                           b"\x00\x00\x00\x00", b"\x0A\x0B\x0C\x0D\x0E\x0F", 0x869B, 34) + b"DIV!"
+    h.ath_hw_rx.append(build_udp_ipx_frame(SRV_MAC, MY_MAC, SRV_IP, MY_IP, 213, 8025, rx_ipx))
+    invoke_netisr_if0()
+
+    seen_flags = struct.unpack("<H", h.mu.mem_read(linear(APP_SEG, 0x0500), 2))[0]
+    assert h.ath_poll_calls == polls_before + 1
+    assert not h.ath_hw_rx
+    assert seen_flags != 0xFFFF and (seen_flags & 0x0200) == 0
+    assert h.mu.mem_read(linear(APP_SEG, 0x0200 + 8), 2) == b"\x00\x00"
+    assert bytes(h.mu.mem_read(linear(APP_SEG, 0x0300 + 30), 4)) == b"DIV!"
